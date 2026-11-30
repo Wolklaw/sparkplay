@@ -1,0 +1,5 @@
+build/
+tests/roms/
+__pycache__/
+*.pyc
+third_party/

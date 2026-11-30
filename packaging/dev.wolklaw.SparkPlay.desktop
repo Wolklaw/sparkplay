@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Spark Play
+GenericName=Game Boy emulator
+Comment=Play Game Boy, Game Boy Color and Game Boy Advance games, with linked windows for trading
+Exec=spark-play
+Icon=dev.wolklaw.SparkPlay
+Terminal=false
+Categories=Game;Emulator;
+Keywords=gameboy;gba;gbc;emulator;pokemon;link;
+StartupWMClass=spark-play

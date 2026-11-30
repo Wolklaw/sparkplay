@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run Spark Play from this checkout (builds the cores first if they're missing or stale).
+here=$(cd "$(dirname "$0")/.." && pwd)
+make -s -C "$here" >&2 || exit 1
+PYTHONPATH="$here/frontend${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m sparkplay "$@"
