@@ -109,6 +109,25 @@ void pica_light_setup(const n3ds_pica *p, pica_lighting *L);
 void pica_light_fragment(const pica_lighting *L, const float quat[4], const float view[3],
                          const u8 tex[3][4], u8 pri[4], u8 sec[4]);
 
+/* The procedural texture unit, read from the registers once per draw call (pica_proctex.c) */
+#define PROCTEX_LEVELS 4
+typedef struct { float val[128], diff[128]; } pica_ptable;
+typedef struct {
+    int on, coord;                /* coord: texture coordinate set 0-2 */
+    u32 clamp[2], shift[2], rgb_func, alpha_func;
+    int separate, noise, filter, levels;
+    float ampl[2], freq[2], phase[2], bias;
+    pica_ptable noise_lut, rgb_lut, alpha_lut;
+    int width[PROCTEX_LEVELS], offset[PROCTEX_LEVELS];
+    float color[256][4], cdiff[256][4];
+} pica_proctex;
+
+void pica_proctex_setup(const n3ds_pica *p, pica_proctex *pt);
+int pica_proctex_needs_lod(const pica_proctex *pt);
+/* the colour table's level of detail from the coordinate here, one pixel right, one down */
+float pica_proctex_lod(const pica_proctex *pt, float u, float v, float ux, float vx, float uy, float vy);
+void pica_proctex_sample(const pica_proctex *pt, float u, float v, float lod, u8 out[4]);
+
 /* pica.c */
 float pica_f24(u32 v);
 void pica_vertex_out(n3ds *s, const pica_vertex *v);   /* primitive assembly */

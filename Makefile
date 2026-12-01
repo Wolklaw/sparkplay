@@ -73,6 +73,12 @@ build/n3ds_boot: tests/n3ds/n3ds_boot.c $(N3DS_SRC) $(wildcard core/n3ds/*.h)
 	@mkdir -p build
 	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/n3ds_boot.c $(N3DS_SRC) -lm
 
+# Renders the procedural texture unit with a few settings: build/n3ds_proctex outdir
+n3ds-proctex: build/n3ds_proctex
+build/n3ds_proctex: tests/n3ds/proctex_test.c core/n3ds/pica_proctex.c $(wildcard core/n3ds/*.h)
+	@mkdir -p build
+	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/proctex_test.c core/n3ds/pica_proctex.c -lm
+
 # Decodes an ADTS AAC file with the core's AAC decoder: build/n3ds_aac in.aac out.raw
 n3ds-aac: build/n3ds_aac
 build/n3ds_aac: tests/n3ds/aac_test.c core/n3ds/aac.c core/n3ds/aac_tables.c $(wildcard core/n3ds/*.h)
@@ -82,4 +88,4 @@ build/n3ds_aac: tests/n3ds/aac_test.c core/n3ds/aac.c core/n3ds/aac_tables.c $(w
 clean:
 	rm -rf build
 
-.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac
+.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac n3ds-proctex

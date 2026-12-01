@@ -173,33 +173,81 @@ static void texel(const u8 *base, u32 fmt, u32 x, u32 y, u32 w, u8 c[4]) {
 
 static const u32 texel_bits[14] = {32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8};
 
+#define TEX_LEVELS 11       /* 1024 down to 1 would be 11; textures stop at 8x8 */
+
 typedef struct {
     const u8 *data;
-    u32 w, h, fmt, wrap_s, wrap_t, linear, type;
+    int w, h;
+} texlevel;
+
+typedef struct {
+    texlevel lv[6][TEX_LEVELS];   /* [face][level]: one face unless it is a cube map */
+    u32 fmt, wrap_s, wrap_t, type;
+    int mag_linear, min_linear, mip_linear;
+    int min_level, max_level;     /* LOD is clamped to these */
+    float bias;                   /* added to the computed LOD */
+    int need_lod;                 /* the level or the filter depends on the LOD */
+    int cube;
     u8 border[4];
 } texunit;
 
 static const u32 unit_base[3] = {0x081, 0x091, 0x099};
 static const u32 unit_fmt[3] = {0x08E, 0x096, 0x09E};
 
-static int get_texture(n3ds *s, int u, texunit *t, u32 face) {
+static u32 level_bytes(int w, int h, u32 fmt) { return (u32)w * (u32)h * texel_bits[fmt] / 8; }
+
+/* Reads a texture unit's registers. Per unit: border colour, size (height in bits 0-10,
+ * width in 16-26), parameters (bit 1 magnification filter, bit 2 minification filter,
+ * bits 8-10 and 12-14 the t and s wrap modes, bit 24 the filter between mipmap levels,
+ * bits 28-30 the texture type), LOD (a signed 1.4.8 bias in bits 0-12, the highest
+ * level in bits 16-19, the lowest in 24-27), then the address. Levels follow each other,
+ * each half the size of the one before. Unit 0's cube maps have six faces at the
+ * addresses in 0x085-0x08A; faces 2-6 give the low 22 bits and share the top ones with
+ * the first face. */
+static int get_texture(n3ds *s, int u, texunit *t) {
     const u32 *r = s->pica->regs;
     u32 b = unit_base[u];
-    t->h = r[b + 1] & 0x7FF;
-    t->w = r[b + 1] >> 16 & 0x7FF;
-    u32 param = r[b + 2];
-    t->linear = param >> 1 & 1;
+    int h = (int)(r[b + 1] & 0x7FF), w = (int)(r[b + 1] >> 16 & 0x7FF);
+    u32 param = r[b + 2], lod = r[b + 3];
+    t->mag_linear = param >> 1 & 1;
+    t->min_linear = param >> 2 & 1;
+    t->mip_linear = param >> 24 & 1;
     t->wrap_t = param >> 8 & 7;
     t->wrap_s = param >> 12 & 7;
     t->type = param >> 28 & 7;
+    if (u && t->type != 0) t->type = 0;     /* only unit 0 has the other types */
+    if (t->type == 5) return 0;             /* disabled */
     t->fmt = r[unit_fmt[u]] & 0xF;
     u32 c = r[b];
     t->border[0] = (u8)c, t->border[1] = (u8)(c >> 8), t->border[2] = (u8)(c >> 16), t->border[3] = (u8)(c >> 24);
-    if (t->fmt > 13 || t->w < 8 || t->h < 8) return 0;
-    u32 addr = r[b + 4];
-    if (u == 0 && face) addr = (addr & ~0x3FFFFFu) | (r[0x085 + face] & 0x3FFFFF);
-    t->data = mem_phys(s, addr << 3, t->w * t->h * texel_bits[t->fmt] / 8);
-    return t->data != NULL;
+    if (t->fmt > 13 || w < 8 || h < 8) return 0;
+    int levels = 1;
+    while (levels < TEX_LEVELS && w >> levels >= 8 && h >> levels >= 8) levels++;
+    t->max_level = (int)(lod >> 16 & 15);
+    if (t->max_level > levels - 1) t->max_level = levels - 1;
+    t->min_level = (int)(lod >> 24 & 15);
+    if (t->min_level > t->max_level) t->min_level = t->max_level;
+    t->bias = (float)((s32)(lod << 19) >> 19) / 256.0f;
+    t->cube = t->type == 1 || t->type == 4;
+    int faces = t->cube ? 6 : 1;
+    for (int f = 0; f < faces; f++) {
+        u32 addr = r[b + 4];
+        if (f) addr = (addr & ~0x3FFFFFu) | (r[0x085 + f] & 0x3FFFFF);
+        u32 total = 0;
+        for (int l = 0; l <= t->max_level; l++) total += level_bytes(w >> l, h >> l, t->fmt);
+        const u8 *d = mem_phys(s, addr << 3, total);
+        if (!d) {   /* the chain runs off the end of memory: keep the levels that fit */
+            d = mem_phys(s, addr << 3, level_bytes(w, h, t->fmt));
+            if (!d) return 0;
+            t->max_level = t->min_level = 0;
+        }
+        for (int l = 0; l <= t->max_level; l++) {
+            t->lv[f][l] = (texlevel){d, w >> l, h >> l};
+            d += level_bytes(w >> l, h >> l, t->fmt);
+        }
+    }
+    t->need_lod = t->max_level > t->min_level || (!t->min_level && t->mag_linear != t->min_linear);
+    return 1;
 }
 
 /* Wraps texel coordinate i into [0, n); -1 means use the border colour */
@@ -223,34 +271,109 @@ static int wrap(int i, int n, u32 mode) {
     return clampi(i, 0, n - 1);                              /* clamp to edge */
 }
 
-static void fetch(const texunit *t, int x, int y, u8 c[4]) {
-    x = wrap(x, (int)t->w, t->wrap_s);
-    y = wrap(y, (int)t->h, t->wrap_t);
+static void fetch(const texunit *t, const texlevel *l, int x, int y, u8 c[4]) {
+    x = wrap(x, l->w, t->wrap_s);
+    y = wrap(y, l->h, t->wrap_t);
     if (x < 0 || y < 0) {
         memcpy(c, t->border, 4);
         return;
     }
-    texel(t->data, t->fmt, (u32)x, t->h - 1 - (u32)y, t->w, c);
+    texel(l->data, t->fmt, (u32)x, (u32)(l->h - 1 - y), (u32)l->w, c);
 }
 
-static void sample(const texunit *t, float u, float v, u8 out[4]) {
-    float fx = u * (float)t->w, fy = v * (float)t->h;
-    if (!t->linear) {
-        fetch(t, (int)floorf(fx), (int)floorf(fy), out);
+static void sample_level(const texunit *t, const texlevel *l, int linear, float u, float v, u8 out[4]) {
+    float fx = u * (float)l->w, fy = v * (float)l->h;
+    if (!linear) {
+        fetch(t, l, (int)floorf(fx), (int)floorf(fy), out);
         return;
     }
     fx -= 0.5f, fy -= 0.5f;
     int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
     float ax = fx - (float)x0, ay = fy - (float)y0;
     u8 c00[4], c10[4], c01[4], c11[4];
-    fetch(t, x0, y0, c00);
-    fetch(t, x0 + 1, y0, c10);
-    fetch(t, x0, y0 + 1, c01);
-    fetch(t, x0 + 1, y0 + 1, c11);
+    fetch(t, l, x0, y0, c00);
+    fetch(t, l, x0 + 1, y0, c10);
+    fetch(t, l, x0, y0 + 1, c01);
+    fetch(t, l, x0 + 1, y0 + 1, c11);
     for (int k = 0; k < 4; k++) {
         float top = c00[k] + (c10[k] - c00[k]) * ax, bot = c01[k] + (c11[k] - c01[k]) * ax;
         out[k] = (u8)(top + (bot - top) * ay + 0.5f);
     }
+}
+
+/* Samples at level of detail lod (log2 of texels per pixel, bias already in). At or
+ * below 0 the texture is magnified: level 0 with the magnification filter. Above it,
+ * the minification filter on the nearest level, or on the two levels around lod
+ * blended by its fraction. */
+static void sample(const texunit *t, int face, float u, float v, float lod, u8 out[4]) {
+    const texlevel *lv = t->lv[face];
+    if (!t->need_lod) {
+        int l = t->min_level;
+        sample_level(t, &lv[l], l ? t->min_linear : t->mag_linear, u, v, out);
+        return;
+    }
+    lod = clampf(lod, (float)t->min_level, (float)t->max_level);
+    if (lod <= 0) {
+        sample_level(t, &lv[0], t->mag_linear, u, v, out);
+        return;
+    }
+    if (!t->mip_linear) {
+        int l = clampi((int)ceilf(lod + 0.5f) - 1, t->min_level, t->max_level);
+        sample_level(t, &lv[l], t->min_linear, u, v, out);
+        return;
+    }
+    int l0 = (int)lod;
+    float f = lod - (float)l0;
+    if (l0 >= t->max_level || f == 0) {
+        sample_level(t, &lv[l0], t->min_linear, u, v, out);
+        return;
+    }
+    u8 a[4], c[4];
+    sample_level(t, &lv[l0], t->min_linear, u, v, a);
+    sample_level(t, &lv[l0 + 1], t->min_linear, u, v, c);
+    for (int k = 0; k < 4; k++) out[k] = (u8)((float)a[k] + (float)(c[k] - a[k]) * f + 0.5f);
+}
+
+/* A cube map's face and the 2D coordinates on it for direction (x, y, z): the face
+ * of the largest component, in the order +x -x +y -y +z -z, with the usual
+ * per-face orientation. face_in >= 0 forces the face (for the neighbours used to
+ * find the LOD, so they stay on the same face). */
+static int cube_coord(float x, float y, float z, int face_in, float *u, float *v) {
+    float ax = fabsf(x), ay = fabsf(y), az = fabsf(z);
+    int face = face_in;
+    if (face < 0) {
+        if (ax >= ay && ax >= az) face = x >= 0 ? 0 : 1;
+        else if (ay >= az) face = y >= 0 ? 2 : 3;
+        else face = z >= 0 ? 4 : 5;
+    }
+    float sc, tc, ma;
+    switch (face) {
+    case 0: sc = -z, tc = -y, ma = ax; break;
+    case 1: sc = z, tc = -y, ma = ax; break;
+    case 2: sc = x, tc = z, ma = ay; break;
+    case 3: sc = x, tc = -z, ma = ay; break;
+    case 4: sc = x, tc = -y, ma = az; break;
+    default: sc = -x, tc = -y, ma = az; break;
+    }
+    if (ma == 0) ma = 1;
+    *u = (sc / ma + 1.0f) * 0.5f;
+    *v = (tc / ma + 1.0f) * 0.5f;
+    return face;
+}
+
+/* A unit's texture coordinates from the fragment's attributes; returns the cube face */
+static int tex_coord(const texunit *t, int u, u32 texcfg, const float *at, int face_in, float *tu, float *tv) {
+    if (u == 0) {
+        float s = at[PV_TC0], q = at[PV_TC0 + 1], w = at[PV_TC0W];
+        if (t->cube) return cube_coord(s, q, w, face_in, tu, tv);
+        if (t->type == 3 && w != 0) s /= w, q /= w;          /* projection */
+        *tu = s, *tv = q;
+    } else if (u == 1 || texcfg >> 13 & 1) {
+        *tu = at[PV_TC1], *tv = at[PV_TC1 + 1];
+    } else {
+        *tu = at[PV_TC2], *tv = at[PV_TC2 + 1];
+    }
+    return 0;
 }
 
 /* ───────────── colour combiner ───────────── */
@@ -573,13 +696,14 @@ typedef struct {
     n3ds *s;
     target t;
     texunit tex[3];
-    int have[3];
+    int have[3], need_lod;
     u32 texcfg, cull, scm;
     int sx0, sy0, sx1, sy1;
     comb_cfg comb;
     int wbuf;
     float dscale, doff;
     pica_lighting light;
+    pica_proctex proc;
     int fog, fog_flip;
     u8 fog_col[3];
     float fog_val[128], fog_diff[128];
@@ -591,7 +715,11 @@ static int rstate_setup(n3ds *s, rstate *rs) {
     rs->s = s;
     if (!get_target(s, &rs->t)) return 0;
     rs->texcfg = r[0x080];
-    for (int u = 0; u < 3; u++) rs->have[u] = rs->texcfg >> u & 1 ? get_texture(s, u, &rs->tex[u], 0) : 0;
+    for (int u = 0; u < 3; u++) rs->have[u] = rs->texcfg >> u & 1 ? get_texture(s, u, &rs->tex[u]) : 0;
+    rs->need_lod = 0;
+    for (int u = 0; u < 3; u++) rs->need_lod |= rs->have[u] && rs->tex[u].need_lod;
+    pica_proctex_setup(p, &rs->proc);
+    rs->need_lod |= pica_proctex_needs_lod(&rs->proc);
     rs->cull = r[0x040] & 3;
     rs->scm = r[0x065] & 3;
     rs->sx0 = (int)(r[0x066] & 0x3FF), rs->sy0 = (int)(r[0x066] >> 16 & 0x3FF);
@@ -634,9 +762,12 @@ static int reads_target(const rstate *rs) {
     for (int u = 0; u < 3; u++) {
         if (!rs->have[u]) continue;
         const texunit *x = &rs->tex[u];
-        const u8 *a = x->data, *b = x->data + x->w * x->h * texel_bits[x->fmt] / 8;
-        if (t->color && a < t->color + t->w * t->h * t->cbpp && t->color < b) return 1;
-        if (t->depth && a < t->depth + t->w * t->h * t->dbpp && t->depth < b) return 1;
+        for (int f = 0; f < (x->cube ? 6 : 1); f++) {
+            const texlevel *top = &x->lv[f][x->max_level];
+            const u8 *a = x->lv[f][0].data, *b = top->data + level_bytes(top->w, top->h, x->fmt);
+            if (t->color && a < t->color + t->w * t->h * t->cbpp && t->color < b) return 1;
+            if (t->depth && a < t->depth + t->w * t->h * t->dbpp && t->depth < b) return 1;
+        }
     }
     return 0;
 }
@@ -693,6 +824,21 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
     const pica_lighting *light = &rs->light;
     int first_attr = light->on ? PV_QUAT : PV_COLOR;
 
+    /* For the level of detail: how the texture coordinate attributes (still divided by
+     * w) and 1/w change from one pixel to the next, across and down */
+    float dax[PV_COUNT], day[PV_COUNT], drwx = 0, drwy = 0;
+    if (rs->need_lod) {
+        float l0x = -(float)(y2 - y1) * 16 * inv_area, l0y = (float)(x2 - x1) * 16 * inv_area;
+        float l1x = -(float)(y0 - y2) * 16 * inv_area, l1y = (float)(x0 - x2) * 16 * inv_area;
+        float l2x = -l0x - l1x, l2y = -l0y - l1y;
+        for (int k = PV_TC0; k < PV_COUNT; k++) {
+            dax[k] = l0x * v0->a[k] + l1x * v1->a[k] + l2x * v2->a[k];
+            day[k] = l0y * v0->a[k] + l1y * v1->a[k] + l2y * v2->a[k];
+        }
+        drwx = l0x * v0->rw + l1x * v1->rw + l2x * v2->rw;
+        drwy = l0y * v0->rw + l1y * v1->rw + l2y * v2->rw;
+    }
+
     for (int py = by0; py <= by1; py++) {
         if (nbands > 1 && (py >> 3) % nbands != band) {
             py |= 7;   /* skip the rest of this tile row */
@@ -721,18 +867,38 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
             sources src;
             for (int k = 0; k < 4; k++) src.primary[k] = to_u8(at[PV_COLOR + k]);
             memset(src.tex, 0, sizeof src.tex);
+            float atx[PV_COUNT], aty[PV_COUNT];
+            if (rs->need_lod) {   /* the attributes one pixel right and one pixel down */
+                float wx = 1.0f / (rw + drwx), wy = 1.0f / (rw + drwy);
+                for (int k = PV_TC0; k < PV_COUNT; k++) {
+                    float a = at[k] * rw;
+                    atx[k] = (a + dax[k]) * wx;
+                    aty[k] = (a + day[k]) * wy;
+                }
+            }
             for (int u = 0; u < 3; u++) {
                 if (!have[u]) continue;
-                float tu, tv;
-                if (u == 0) {
-                    tu = at[PV_TC0], tv = at[PV_TC0 + 1];
-                    if (tex[0].type == 3 && at[PV_TC0W] != 0) tu /= at[PV_TC0W], tv /= at[PV_TC0W];
-                } else if (u == 1 || texcfg >> 13 & 1) {
-                    tu = at[PV_TC1], tv = at[PV_TC1 + 1];
-                } else {
-                    tu = at[PV_TC2], tv = at[PV_TC2 + 1];
+                const texunit *x = &tex[u];
+                float tu, tv, lod = 0;
+                int face = tex_coord(x, u, texcfg, at, -1, &tu, &tv);
+                if (x->need_lod) {
+                    float ux, vx, uy, vy;
+                    tex_coord(x, u, texcfg, atx, face, &ux, &vx);
+                    tex_coord(x, u, texcfg, aty, face, &uy, &vy);
+                    float W = (float)x->lv[0][0].w, H = (float)x->lv[0][0].h;
+                    float dux = (ux - tu) * W, dvx = (vx - tv) * H, duy = (uy - tu) * W, dvy = (vy - tv) * H;
+                    float rho2 = fmaxf(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
+                    lod = (rho2 > 0 ? 0.5f * log2f(rho2) : -100.0f) + x->bias;
                 }
-                sample(&tex[u], tu, tv, src.tex[u]);
+                sample(x, face, tu, tv, lod, src.tex[u]);
+            }
+            if (rs->proc.on) {
+                static const int pc[3] = {PV_TC0, PV_TC1, PV_TC2};
+                int k = pc[rs->proc.coord];
+                float lod = 0;
+                if (pica_proctex_needs_lod(&rs->proc))
+                    lod = pica_proctex_lod(&rs->proc, at[k], at[k + 1], atx[k], atx[k + 1], aty[k], aty[k + 1]);
+                pica_proctex_sample(&rs->proc, at[k], at[k + 1], lod, src.tex[3]);
             }
             if (light->on) {
                 pica_light_fragment(light, &at[PV_QUAT], &at[PV_VIEW], (const u8 (*)[4])src.tex, src.frag_pri, src.frag_sec);
