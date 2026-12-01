@@ -124,6 +124,18 @@ int kernel_new_shmem(n3ds *s, u32 size, u32 other_perm) {
     return obj;
 }
 
+u32 kernel_free_area(n3ds *s, u32 lo, u32 hi, u32 size) {
+    size = (size + 0xFFF) & ~0xFFFu;
+    if (!size || lo & 0xFFF || hi < lo || size > hi - lo) return 0;
+    for (u32 a = lo; size <= hi - a; a += 0x1000) {
+        u32 k = 0;
+        while (k < size && s->page_state[(a + k) >> 12] == MS_FREE) k += 0x1000;
+        if (k == size) return a;
+        a += k;   /* past the used page */
+    }
+    return 0;
+}
+
 int kernel_obj_index(n3ds *s, u32 handle, int type) {
     n3ds_obj *o = kernel_obj(s, handle, type);
     return o ? (int)(o - s->objs) : -1;
@@ -539,13 +551,9 @@ static u32 map_block(n3ds *s, n3ds_obj *o, u32 addr, u32 perm) {
     }
     if (o->u.shm.mapped_at) return R_INVALID_COMBINATION;
     if (addr & 0xFFF) return R_MISALIGNED_ADDRESS;
+    if (!addr) addr = o->u.shm.fixed_va;
     if (!addr) {   /* find room in the shared memory area */
-        for (u32 a = N3DS_SHMEM_VADDR; a + size <= N3DS_SHMEM_END; a += 0x1000) {
-            u32 k = 0;
-            while (k < size && s->page_state[(a + k) >> 12] == MS_FREE) k += 0x1000;
-            if (k == size) { addr = a; break; }
-            a += k;
-        }
+        addr = kernel_free_area(s, N3DS_SHMEM_VADDR, N3DS_SHMEM_END, size);
         if (!addr) return R_OUT_OF_MEMORY;
     }
     for (u32 k = 0; k < size; k += 0x1000)

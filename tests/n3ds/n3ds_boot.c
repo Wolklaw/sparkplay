@@ -29,6 +29,26 @@ static n3ds *g_s;
 
 /* The local wall clock as milliseconds since 1970-01-01 00:00, without timegm or
  * tm_gmtoff (Windows has neither): days from the civil date, then the time of day. */
+/* The system font games ask for; the default is used when present, -F must work */
+#define DEFAULT_FONT "core/n3ds/font/sparkfont.bcfnt"
+
+static int load_font(n3ds *s, const char *path, int required) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (!required) return 0;
+        perror(path);
+        return 1;
+    }
+    u8 *buf = NULL;
+    long n = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+    int bad = n <= 0 || n > 0x1000000 || fseek(f, 0, SEEK_SET) || !(buf = malloc((size_t)n)) ||
+              fread(buf, 1, (size_t)n, f) != (size_t)n || n3ds_set_shared_font(s, buf, (u32)n);
+    free(buf);
+    fclose(f);
+    if (bad) fprintf(stderr, "%s: not a font the core can use\n", path);
+    return bad;
+}
+
 static s64 local_ms(void) {
     time_t now = time(NULL);
     struct tm *lt = localtime(&now);
@@ -150,6 +170,7 @@ int main(int argc, char **argv) {
     long frames = 60;
     int trace = 0;
     const char *shot = NULL;
+    const char *font = NULL;
     enum { MAX_DUMPS = 8, MAX_EVENTS = 512 };
     u32 dump_at[MAX_DUMPS], dump_len[MAX_DUMPS];
     int ndump = 0;
@@ -160,6 +181,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) trace = 1;
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) shot = argv[++i];
+        else if (!strcmp(argv[i], "-F") && i + 1 < argc) font = argv[++i];
         else if ((!strcmp(argv[i], "-m") && ndump == MAX_DUMPS) || (!strcmp(argv[i], "-k") && npress == MAX_EVENTS) ||
                  (!strcmp(argv[i], "-T") && ntouch == MAX_EVENTS) || (!strcmp(argv[i], "-S") && nshot == MAX_EVENTS)) {
             fprintf(stderr, "too many %s options\n", argv[i]);
@@ -198,7 +220,7 @@ int main(int argc, char **argv) {
         else frames = strtol(argv[i], NULL, 0);
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-F font.bcfnt] [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -212,6 +234,11 @@ int main(int argc, char **argv) {
         printf("error: %s\n", err);
         fclose(f);
         return 1;
+    }
+    if (load_font(s, font ? font : DEFAULT_FONT, font != NULL)) {
+        n3ds_destroy(s);
+        fclose(f);
+        return 2;
     }
     g_s = s;
     s->log = print_line;

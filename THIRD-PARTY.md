@@ -14,3 +14,7 @@ Azahar is a separate program: Spark Play loads its libretro build as a library t
 libretro interface and starts its app as a separate process. Every Spark Play release has
 Azahar's full source for the version it ships attached next to the installers
 (`azahar-unified-source-<version>.tar.xz`).
+
+The 3DS core's system font, `core/n3ds/font/sparkfont.bcfnt`, is drawn from Noto Sans and
+Noto Sans CJK by `tools/make_3ds_font.py`. It is under the SIL Open Font License 1.1, not
+MIT; `core/n3ds/font/LICENSE` has the notices and the license text.

@@ -130,6 +130,82 @@ static void get_param(n3ds *s, u32 *cmd, int take) {
     if (take) a->has_param = 0;
 }
 
+/* ───────────── the shared font ─────────────
+ * Games draw their text with a system font they get from APT as a shared memory block:
+ * 0x80 bytes of header (u32 2 = loaded, u32 font region, u32 font size), then the font.
+ * The file is a CFNT whose section offsets count from its start; in the block it is a
+ * "CFNU" whose offsets are addresses, so a game can follow them as plain pointers. Like
+ * on a 3DS the block has a fixed address, the one its memory has in the linear heap
+ * area, and mapping it at address 0 puts it there. */
+#define FONT_HEADER 0x80
+#define FONT_BLOCK 0x332000u   /* what the system sets aside for it */
+#define FONT_MAX_CHAIN 256     /* width and code map sections, more means a broken file */
+
+/* Turns the offset at f[at] into an address. Returns the offset (0 stays 0); sets *bad
+ * if the field or the offset it holds is outside the file. */
+static u32 font_ptr(u8 *f, u32 size, u32 at, u32 base, int *bad) {
+    if (at > size - 4) { *bad = 1; return 0; }
+    u32 off = rd32(f + at);
+    if (!off) return 0;
+    if (off < 8 || off >= size) { *bad = 1; return 0; }
+    wr32(f + at, base + off);
+    return off;
+}
+
+/* Lays out the font at f (size bytes) for an address of base; 0 if it isn't a CFNT */
+static int font_relocate(u8 *f, u32 size, u32 base) {
+    int bad = 0;
+    if (size < 0x34 || memcmp(f, "CFNT", 4)) return 0;
+    u32 finf = rd16(f + 6);
+    if (finf > size - 0x20 || memcmp(f + finf, "FINF", 4)) return 0;
+    u32 tglp = font_ptr(f, size, finf + 0x10, base, &bad);
+    if (!tglp || bad) return 0;
+    font_ptr(f, size, tglp + 20, base, &bad);   /* the glyph sheets */
+    for (int list = 0; list < 2; list++) {      /* widths, then code maps: chains */
+        u32 p = font_ptr(f, size, finf + (list ? 0x18 : 0x14), base, &bad);
+        for (int n = 0; p && !bad; n++) {
+            if (n == FONT_MAX_CHAIN) return 0;
+            p = font_ptr(f, size, p + (list ? 8 : 4), base, &bad);
+        }
+    }
+    if (bad) return 0;
+    memcpy(f, "CFNU", 4);
+    return 1;
+}
+
+/* Makes the font block on first use; returns its object, 0 if there's no usable font */
+static u16 font_block(n3ds *s) {
+    n3ds_apt *a = &s->apt;
+    if (a->font_obj || !s->font) return a->font_obj;
+    u32 size = s->font_size + FONT_HEADER > FONT_BLOCK ? s->font_size + FONT_HEADER : FONT_BLOCK;
+    size = (size + 0xFFF) & ~0xFFFu;
+    int obj = kernel_new_shmem(s, size, MP_R);
+    if (obj < 0) return 0;
+    n3ds_obj *o = &s->objs[obj];
+    u32 pa = o->u.shm.paddr;
+    u32 end = s->linear_base + (s->linear_base == N3DS_LINEAR_OLD ? 0x08000000u : N3DS_FCRAM_SIZE);
+    u32 va = s->linear_base + (pa - N3DS_FCRAM_PADDR);
+    if (va < s->linear_base || size > end - va || kernel_free_area(s, va, va + size, size) != va)
+        va = kernel_free_area(s, N3DS_SHMEM_VADDR, N3DS_SHMEM_END, size);
+    u8 *host = mem_phys(s, pa, size);
+    if (!va || !host) {
+        kernel_obj_put(s, obj);
+        return 0;
+    }
+    memcpy(host + FONT_HEADER, s->font, s->font_size);
+    if (!font_relocate(host + FONT_HEADER, s->font_size, va + FONT_HEADER)) {
+        n3ds_log(s, "APT: the shared font isn't a CFNT file this core can read");
+        kernel_obj_put(s, obj);
+        return 0;
+    }
+    wr32(host, 2);
+    wr32(host + 4, 1);   /* the standard font (Japan, the Americas, Europe) */
+    wr32(host + 8, s->font_size);
+    o->u.shm.fixed_va = va;
+    a->font_obj = (u16)obj;
+    return a->font_obj;
+}
+
 void apt_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
     n3ds_apt *a = &s->apt;
     u32 id = cmd[0] >> 16;
@@ -210,6 +286,16 @@ void apt_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         a->has_param = 0;
         reply(cmd, id, 2, 0, R_OK);
         cmd[2] = had;
+        return;
+    }
+    case 0x0044: { /* GetSharedFont: the font block and where it goes */
+        u16 obj = font_block(s);
+        u32 h = obj ? kernel_handle_to(s, obj) : 0;
+        if (!obj) n3ds_log(s, "APT: the game wants the shared font and there is none");
+        reply(cmd, id, 2, 2, !obj ? R_NOT_FOUND : h ? R_OK : R_OUT_OF_HANDLES);
+        cmd[2] = obj ? s->objs[obj].u.shm.fixed_va : 0;
+        cmd[3] = COPY_HANDLES(1);
+        cmd[4] = h;
         return;
     }
     case 0x0043:   /* NotifyToWait */

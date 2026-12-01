@@ -98,10 +98,23 @@ n3ds *n3ds_create(n3ds_read_fn read, void *user, u64 file_size, char *err, size_
     return s;
 }
 
+int n3ds_set_shared_font(n3ds *s, const void *data, u32 size) {
+    /* a CFNT header and its FINF at the least; APT checks the rest when it lays it out */
+    if (!s || !data || size < 0x34 || size > 0x1000000 || memcmp(data, "CFNT", 4)) return -1;
+    u8 *copy = malloc(size);
+    if (!copy) return -1;
+    memcpy(copy, data, size);
+    free(s->font);
+    s->font = copy;
+    s->font_size = size;
+    return 0;
+}
+
 void n3ds_destroy(n3ds *s) {
     if (!s) return;
     if (s->has_romfs) n3ds_romfs_close(&s->romfs);
     fs_free(s);
+    free(s->font);
     pica_free(s);
     mem_free(s);
     n3ds_title_free(&s->title);

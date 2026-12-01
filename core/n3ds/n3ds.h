@@ -96,6 +96,8 @@ typedef struct {
             u32 app_va;            /* ... the application made it from its own memory */
             u32 size, my_perm, other_perm;
             u32 mapped_at;         /* where the application mapped it, 0 = not */
+            u32 fixed_va;          /* where it goes when the application lets the kernel
+                                      pick (address 0), 0 = anywhere free */
         } shm;
         struct { u16 service; u32 data[8]; } ses;  /* data: the service's per-session state */
     } u;
@@ -137,6 +139,7 @@ typedef struct {
     u8 param[0x1000];
     u32 lib_appid;                         /* library applet the game prepared, 0 = none */
     u16 capture_obj;                       /* the screen capture block it got back */
+    u16 font_obj;                          /* the shared font block, 0 = not made yet */
 } n3ds_apt;
 
 /* GSP: the GPU service. The game queues GPU work in a shared page and hears back
@@ -226,6 +229,8 @@ struct n3ds {
     u32 app_used;                 /* bytes the application has committed */
     u32 linear_base;
     u32 kernel_version;           /* from the ExHeader, e.g. 0x0232 = 2.50 */
+    u8 *font;                     /* the system font (CFNT) games ask APT for, or NULL */
+    u32 font_size;
 
     n3ds_title title;
     n3ds_read_fn read;
@@ -281,6 +286,10 @@ n3ds *n3ds_create(n3ds_read_fn read, void *user, u64 file_size, char *err, size_
                   s64 local_ms_now);
 void n3ds_destroy(n3ds *s);
 void n3ds_run_frame(n3ds *s);
+/* Gives the core the system font (a CFNT file) that games draw their text with; call it
+ * before the first frame. The core keeps its own copy. Returns 0, or -1 if the data
+ * isn't a font it can use (the games that need one then stop when they ask for it). */
+int n3ds_set_shared_font(n3ds *s, const void *data, u32 size);
 
 /* ───────────── internal ───────────── */
 void n3ds_log(n3ds *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -321,6 +330,7 @@ n3ds_thread *kernel_current(n3ds *s);
 u32 kernel_handle_to(n3ds *s, int obj);    /* a new handle to an existing object, 0 = full */
 int kernel_new_event(n3ds *s, int reset);  /* an event object only the system holds, -1 = full */
 int kernel_new_shmem(n3ds *s, u32 size, u32 other_perm);   /* system memory block, -1 = full */
+u32 kernel_free_area(n3ds *s, u32 lo, u32 hi, u32 size);   /* first free range in [lo, hi), 0 = none */
 int kernel_obj_index(n3ds *s, u32 handle, int type);       /* -1 = not that kind of handle */
 
 /* IPC header: command, normal words, translate words */
