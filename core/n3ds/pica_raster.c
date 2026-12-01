@@ -312,6 +312,51 @@ static void fetch(etc_cache *ec, const texunit *t, const texlevel *l, int x, int
     texel(ec, l->data, t->fmt, (u32)x, (u32)(l->h - 1 - y), (u32)l->w, c);
 }
 
+typedef float v4f __attribute__((vector_size(16)));
+typedef int v4i __attribute__((vector_size(16)));
+typedef u8 v4b __attribute__((vector_size(4)));
+
+static inline v4f texf(const u8 c[4]) {
+    v4b b;
+    memcpy(&b, c, 4);
+    return __builtin_convertvector(b, v4f);
+}
+
+/* The four texels around (x0, y0) for bilinear filtering: each axis wraps once, and
+ * when all four sit in one ETC1 block the block is looked up once */
+static void quad(etc_cache *ec, const texunit *t, const texlevel *l, int x0, int y0, u8 c[4][4]) {
+    int xs[2] = {wrap(x0, l->w, t->wrap_s), wrap(x0 + 1, l->w, t->wrap_s)};
+    int ys[2] = {wrap(y0, l->h, t->wrap_t), wrap(y0 + 1, l->h, t->wrap_t)};
+    u32 w = (u32)l->w;
+    if (t->fmt >= 12 && (xs[0] | xs[1] | ys[0] | ys[1]) >= 0) {
+        u32 r0 = (u32)(l->h - 1 - ys[0]), r1 = (u32)(l->h - 1 - ys[1]);
+        u32 a = (u32)xs[0], b = (u32)xs[1];
+        if (a >> 2 == b >> 2 && r0 >> 2 == r1 >> 2) {
+            u32 tile = (r0 >> 3) * (w >> 3) + (a >> 3);
+            u32 sub = (a >> 2 & 1) | (r0 >> 2 & 1) << 1;
+            u32 bs = t->fmt == 13 ? 16 : 8;
+            const u8 *p = l->data + (tile * 4 + sub) * bs;
+            u64 alpha = ~0ull, blk;
+            if (t->fmt == 13) {
+                memcpy(&alpha, p, 8);
+                p += 8;
+            }
+            memcpy(&blk, p, 8);
+            const u32 *px = etc_block(ec, blk, alpha);
+            memcpy(c[0], &px[(a & 3) * 4 + (r0 & 3)], 4);
+            memcpy(c[1], &px[(b & 3) * 4 + (r0 & 3)], 4);
+            memcpy(c[2], &px[(a & 3) * 4 + (r1 & 3)], 4);
+            memcpy(c[3], &px[(b & 3) * 4 + (r1 & 3)], 4);
+            return;
+        }
+    }
+    for (int j = 0; j < 4; j++) {
+        int x = xs[j & 1], y = ys[j >> 1];
+        if (x < 0 || y < 0) memcpy(c[j], t->border, 4);
+        else texel(ec, l->data, t->fmt, (u32)x, (u32)(l->h - 1 - y), w, c[j]);
+    }
+}
+
 static void sample_level(etc_cache *ec, const texunit *t, const texlevel *l, int linear, float u, float v, u8 out[4]) {
     float fx = u * (float)l->w, fy = v * (float)l->h;
     if (!linear) {
@@ -321,15 +366,12 @@ static void sample_level(etc_cache *ec, const texunit *t, const texlevel *l, int
     fx -= 0.5f, fy -= 0.5f;
     int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
     float ax = fx - (float)x0, ay = fy - (float)y0;
-    u8 c00[4], c10[4], c01[4], c11[4];
-    fetch(ec, t, l, x0, y0, c00);
-    fetch(ec, t, l, x0 + 1, y0, c10);
-    fetch(ec, t, l, x0, y0 + 1, c01);
-    fetch(ec, t, l, x0 + 1, y0 + 1, c11);
-    for (int k = 0; k < 4; k++) {
-        float top = c00[k] + (c10[k] - c00[k]) * ax, bot = c01[k] + (c11[k] - c01[k]) * ax;
-        out[k] = (u8)(top + (bot - top) * ay + 0.5f);
-    }
+    u8 c[4][4];
+    quad(ec, t, l, x0, y0, c);
+    v4f c00 = texf(c[0]), c10 = texf(c[1]), c01 = texf(c[2]), c11 = texf(c[3]);
+    v4f top = c00 + (c10 - c00) * ax, bot = c01 + (c11 - c01) * ax;
+    v4i r = __builtin_convertvector(top + (bot - top) * ay + 0.5f, v4i);
+    for (int k = 0; k < 4; k++) out[k] = (u8)r[k];
 }
 
 /* Samples at level of detail lod (log2 of texels per pixel, bias already in). At or
@@ -623,16 +665,20 @@ static void alpha_operands(u32 op, const u32 *c, int n, int *o) {
 
 static inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-/* A combine function over one channel of n fragments, clamped, scaled and clamped again */
+/* x / 255 for 0 <= x <= 66298, in a form that vectorizes (a signed division doesn't) */
+static inline int d255(int x) { return (int)((u32)x * 0x8081u >> 23); }
+
+/* A combine function over one channel of n fragments, clamped, scaled and clamped again.
+ * Operands are 0..255, so every product below is at most 255 * 255. */
 static void combine(u32 op, const int *a, const int *b, const int *c, int sc, int n, int *o) {
     switch (op) {
-    case 1: for (int i = 0; i < n; i++) o[i] = a[i] * b[i] / 255; break;
+    case 1: for (int i = 0; i < n; i++) o[i] = d255(a[i] * b[i]); break;
     case 2: for (int i = 0; i < n; i++) o[i] = a[i] + b[i]; break;
     case 3: for (int i = 0; i < n; i++) o[i] = a[i] + b[i] - 128; break;
-    case 4: for (int i = 0; i < n; i++) o[i] = (a[i] * c[i] + b[i] * (255 - c[i])) / 255; break;
+    case 4: for (int i = 0; i < n; i++) o[i] = d255(a[i] * c[i] + b[i] * (255 - c[i])); break;
     case 5: for (int i = 0; i < n; i++) o[i] = a[i] - b[i]; break;
-    case 8: for (int i = 0; i < n; i++) o[i] = a[i] * b[i] / 255 + c[i]; break;
-    case 9: for (int i = 0; i < n; i++) o[i] = (a[i] + b[i] > 255 ? 255 : a[i] + b[i]) * c[i] / 255; break;
+    case 8: for (int i = 0; i < n; i++) o[i] = d255(a[i] * b[i]) + c[i]; break;
+    case 9: for (int i = 0; i < n; i++) o[i] = d255((a[i] + b[i] > 255 ? 255 : a[i] + b[i]) * c[i]); break;
     default: for (int i = 0; i < n; i++) o[i] = a[i]; break;
     }
     for (int i = 0; i < n; i++) o[i] = clamp8(clamp8(o[i]) * sc);
@@ -817,29 +863,61 @@ static int depth_stencil(const fb_regs *fb, const target *t, u32 off, float dept
     return 1;
 }
 
+/* RGBA8 targets (format 0) hold the word 0xRRGGBBAA: one byte swap each way */
+static inline void read_color(u32 fmt, const u8 *p, u8 c[4]) {
+    if (fmt) {
+        pica_decode_color(fmt, p, c);
+        return;
+    }
+    u32 v;
+    memcpy(&v, p, 4);
+    v = __builtin_bswap32(v);
+    memcpy(c, &v, 4);
+}
+
+static inline void write_color(u32 fmt, u8 *p, const u8 c[4]) {
+    if (fmt) {
+        pica_encode_color(fmt, p, c);
+        return;
+    }
+    u32 v;
+    memcpy(&v, c, 4);
+    v = __builtin_bswap32(v);
+    memcpy(p, &v, 4);
+}
+
 /* Blending or the logic op, then the colour write mask */
 static void color_out(const fb_regs *fb, const target *t, u32 off, const u8 col[4]) {
     const u32 *r = fb->r - 0x100;
-    u32 dm = r[0x107];
-    if (!t->color || !(dm >> 8 & 0xF)) return;
+    u32 dm = r[0x107], mask = dm >> 8 & 0xF;
+    if (!t->color || !mask) return;
     u8 *cp = t->color + off * t->cbpp;
     u8 dst[4], out[4];
-    pica_decode_color(t->cfmt, cp, dst);
+    if (!(r[0x100] >> 8 & 1) && (r[0x102] & 0xF) == 3 && mask == 0xF) {   /* a plain copy */
+        write_color(t->cfmt, cp, col);
+        return;
+    }
+    read_color(t->cfmt, cp, dst);
     if (r[0x100] >> 8 & 1) {   /* blending */
         u32 b = r[0x101], kc = r[0x103];
-        u8 konst[4] = {(u8)kc, (u8)(kc >> 8), (u8)(kc >> 16), (u8)(kc >> 24)};
-        for (int k = 0; k < 4; k++) {
-            u32 eq = k < 3 ? b & 7 : b >> 8 & 7;
-            u32 sf = k < 3 ? b >> 16 & 0xF : b >> 24 & 0xF, df = k < 3 ? b >> 20 & 0xF : b >> 28 & 0xF;
-            int s = factor(sf, k, col, dst, konst), d = factor(df, k, col, dst, konst);
-            out[k] = (u8)clampi(equation(eq, s, d, col[k], dst[k]), 0, 255);
+        if (b == 0x76760000) {   /* add, source alpha and one minus source alpha, for all four */
+            int a = col[3];
+            for (int k = 0; k < 4; k++) out[k] = (u8)d255(col[k] * a + dst[k] * (255 - a));
+        } else {
+            u8 konst[4] = {(u8)kc, (u8)(kc >> 8), (u8)(kc >> 16), (u8)(kc >> 24)};
+            for (int k = 0; k < 4; k++) {
+                u32 eq = k < 3 ? b & 7 : b >> 8 & 7;
+                u32 sf = k < 3 ? b >> 16 & 0xF : b >> 24 & 0xF, df = k < 3 ? b >> 20 & 0xF : b >> 28 & 0xF;
+                int s = factor(sf, k, col, dst, konst), d = factor(df, k, col, dst, konst);
+                out[k] = (u8)clampi(equation(eq, s, d, col[k], dst[k]), 0, 255);
+            }
         }
     } else {
         for (int k = 0; k < 4; k++) out[k] = logic(r[0x102], col[k], dst[k]);
     }
     for (int k = 0; k < 4; k++)
-        if (!(dm >> (8 + k) & 1)) out[k] = dst[k];
-    pica_encode_color(t->cfmt, cp, out);
+        if (!(mask >> k & 1)) out[k] = dst[k];
+    write_color(t->cfmt, cp, out);
 }
 
 /* Writes one fragment through the alpha test, stencil, depth and blending, in that order */
@@ -894,6 +972,8 @@ typedef struct {
     float fog_val[128], fog_diff[128];
     int early_ds;                   /* depth and stencil can run before shading */
     int color_on;                   /* the colour buffer gets written at all */
+    int attr_lo, attr_hi;           /* the attributes shading reads: [attr_lo, attr_hi) */
+    int primary;                    /* the combiners read the primary colour */
 } rstate;
 
 static int rstate_setup(n3ds *s, rstate *rs) {
@@ -922,6 +1002,18 @@ static int rstate_setup(n3ds *s, rstate *rs) {
     pica_proctex_setup(p, &rs->proc);
     if (!(uses >> 6 & 1)) rs->proc.on = 0;
     rs->need_lod |= pica_proctex_needs_lod(&rs->proc);
+    /* Only the attributes something reads get interpolated for each fragment */
+    static const int proc_attr[3] = {PV_TC0, PV_TC1, PV_TC2};
+    u32 need = 0;
+    rs->primary = uses & 1;
+    if (rs->primary) need |= 0xFu << PV_COLOR;
+    if (rs->light.on) need |= 0xFu << PV_QUAT | 0x7u << PV_VIEW;
+    if (rs->have[0]) need |= 3u << PV_TC0 | 1u << PV_TC0W;
+    if (rs->have[1]) need |= 3u << PV_TC1;
+    if (rs->have[2]) need |= 3u << (rs->texcfg >> 13 & 1 ? PV_TC1 : PV_TC2);
+    if (rs->proc.on) need |= 3u << proc_attr[rs->proc.coord];
+    rs->attr_lo = need ? __builtin_ctz(need) : 0;
+    rs->attr_hi = need ? 32 - __builtin_clz(need) : 0;
     rs->cull = r[0x040] & 3;
     rs->scm = r[0x065] & 3;
     rs->sx0 = (int)(r[0x066] & 0x3FF), rs->sy0 = (int)(r[0x066] >> 16 & 0x3FF);
@@ -967,7 +1059,6 @@ static float fog_factor(const rstate *rs, float depth) {
 typedef struct {
     const wv *v[3];
     float dax[PV_COUNT], day[PV_COUNT], drwx, drwy;   /* attribute steps for the LOD */
-    int first_attr;
 } tri;
 
 /* Shades and writes the n fragments of row py collected in sc */
@@ -975,20 +1066,25 @@ static void shade(const rstate *rs, shade_ctx *sc, const tri *tr, int py, int n)
     const target *t = &rs->t;
     const wv *v0 = tr->v[0], *v1 = tr->v[1], *v2 = tr->v[2];
     etc_cache *ec = &sc->etc;
+    int lo = rs->attr_lo, hi = rs->attr_hi;
     for (int i = 0; i < n; i++) {
         float l0 = sc->l0[i], l1 = sc->l1[i], l2 = sc->l2[i], w = sc->w[i];
         float *at = sc->at[i];
-        for (int k = tr->first_attr; k < PV_COUNT; k++)
+        for (int k = lo; k < hi; k++)
             at[k] = (l0 * v0->a[k] + l1 * v1->a[k] + l2 * v2->a[k]) * w;
-        u8 c[4];
-        for (int k = 0; k < 4; k++) c[k] = to_u8(at[PV_COLOR + k]);
-        memcpy(&sc->src[SRC_PRIMARY][i], c, 4);
     }
+    if (rs->primary)
+        for (int i = 0; i < n; i++) {
+            u8 c[4];
+            for (int k = 0; k < 4; k++) c[k] = to_u8(sc->at[i][PV_COLOR + k]);
+            memcpy(&sc->src[SRC_PRIMARY][i], c, 4);
+        }
     if (rs->need_lod) {   /* the attributes one pixel right and one pixel down */
+        int tlo = lo > PV_TC0 ? lo : PV_TC0;
         for (int i = 0; i < n; i++) {
             float rw = sc->rw[i];
             float wx = 1.0f / (rw + tr->drwx), wy = 1.0f / (rw + tr->drwy);
-            for (int k = PV_TC0; k < PV_COUNT; k++) {
+            for (int k = tlo; k < hi; k++) {
                 float a = sc->at[i][k] * rw;
                 sc->atx[i][k] = (a + tr->dax[k]) * wx;
                 sc->aty[i][k] = (a + tr->day[k]) * wy;
@@ -1128,7 +1224,6 @@ static void raster(const rstate *rs, shade_ctx *sc, const wv *v0, const wv *v1, 
     float inv_area = 1.0f / (float)area;
     tri tr;
     tr.v[0] = v0, tr.v[1] = v1, tr.v[2] = v2;
-    tr.first_attr = rs->light.on ? PV_QUAT : PV_COLOR;
     tr.drwx = tr.drwy = 0;
 
     /* For the level of detail: how the texture coordinate attributes (still divided by
