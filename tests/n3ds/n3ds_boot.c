@@ -1,0 +1,83 @@
+/* Starts a 3DS game on our core with no screen and runs it for a number of frames,
+ * printing the kernel's log: which system calls and services the game reached and
+ * where it stopped.
+ *
+ *   build/n3ds_boot game.3ds [frames] [-t]      (-t logs every system call and request)
+ *
+ * Exits 0 if it ran every frame, 1 if the game halted. */
+#define _FILE_OFFSET_BITS 64
+#include "n3ds/n3ds.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int read_file(void *user, u64 off, void *buf, u32 len) {
+    FILE *f = user;
+    if (fseeko(f, (off_t)off, SEEK_SET)) return -1;
+    return fread(buf, 1, len, f) == len ? 0 : -1;
+}
+
+static n3ds *g_s;
+
+static void print_line(void *user, const char *line) {
+    printf("[%6llu] %s\n", (unsigned long long)g_s->frames, line);
+}
+
+int main(int argc, char **argv) {
+    const char *path = NULL;
+    long frames = 60;
+    int trace = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-t")) trace = 1;
+        else if (!path) path = argv[i];
+        else frames = strtol(argv[i], NULL, 0);
+    }
+    if (!path) {
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t]\n");
+        return 2;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); return 2; }
+    fseeko(f, 0, SEEK_END);
+    u64 size = (u64)ftello(f);
+
+    char err[256];
+    n3ds *s = n3ds_create(read_file, f, size, err, sizeof err, (s64)time(NULL) * 1000);
+    if (!s) {
+        printf("error: %s\n", err);
+        fclose(f);
+        return 1;
+    }
+    g_s = s;
+    s->log = print_line;
+    s->trace = trace;
+    printf("%s \"%s\": entry %08x, priority %u, linear heap at %08x\n", s->title.product_code,
+           s->title.title, s->title.text.addr, s->title.priority, s->linear_base);
+
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (long i = 0; i < frames && !s->halted; i++) n3ds_run_frame(s);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    double secs = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+
+    int threads = 0;
+    for (int i = 0; i < N3DS_MAX_THREADS; i++)
+        if (s->threads[i].state != TH_FREE && s->threads[i].state != TH_DEAD) threads++;
+    printf("%llu frames, %llu instructions, %.0f%% idle, %d threads, %u KB committed, %.2f s\n",
+           (unsigned long long)s->frames, (unsigned long long)s->cpu.ticks,
+           100.0 * (double)s->idle / (double)(n3ds_now(s) ? n3ds_now(s) : 1), threads,
+           s->app_used / 1024, secs);
+    for (int i = 0; i < N3DS_MAX_THREADS; i++) {
+        n3ds_thread *t = &s->threads[i];
+        static const char *st[] = {"free", "ready", "wait", "arbiter", "sleep", "dead"};
+        if (t->state == TH_FREE) continue;
+        u32 pc = i == s->cur ? s->cpu.pc : t->ctx.pc;
+        printf("  thread %u prio %d %s pc %08x\n", t->id, t->prio, st[t->state], pc);
+    }
+    int halted = s->halted;
+    if (halted) printf("halted: %s\n", s->halt_reason);
+    n3ds_destroy(s);
+    fclose(f);
+    return halted ? 1 : 0;
+}
