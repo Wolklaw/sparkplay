@@ -33,6 +33,14 @@ static void put64(u8 *p, u64 v) { memcpy(p, &v, 8); }
 static u32 get32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
 static u64 get64(const u8 *p) { u64 v; memcpy(&v, p, 8); return v; }
 
+/* The HID module samples the pad and touch screen several times a frame, and games read
+ * back the last few samples each frame. With one sample per frame they would read
+ * older frames' samples as new, so a tap held over a few frames turned into several
+ * presses (Ultra Moon's name keyboard typed "Qqq"). We write four evenly spaced
+ * samples per frame, the newest at the current time and holding this frame's input. */
+#define SAMPLES 4
+#define SAMPLE_TICKS (N3DS_TICK_HZ / 60 / SAMPLES)
+
 /* Moves a ring's tick and index on; returns the new index */
 static u32 ring_next(u8 *base, u64 now, u32 entries) {
     put64(base + 8, get64(base));
@@ -360,24 +368,38 @@ void hid_update(n3ds *s) {
     u32 prev = h->last_buttons;
     h->last_buttons = held;
 
-    u32 i = ring_next(sh, now, 8);
+    /* the first samples repeat the state before this frame, the newest has the new one */
+    u8 last_pad[0x10], last_touch[8];
+    memcpy(last_pad, sh + 0x28 + get32(sh + 0x10) % 8 * 0x10, 0x10);
+    memcpy(last_touch, sh + 0xC8 + get32(sh + 0xB8) % 8 * 8, 8);
+    memset(last_pad + 4, 0, 8);   /* nothing pressed or released while it repeats */
+    u32 i;
+    u8 *e;
+    for (int n = 0; n < SAMPLES; n++) {
+        int newest = n == SAMPLES - 1;
+        u64 t = now - (u64)(SAMPLES - 1 - n) * SAMPLE_TICKS;
+        i = ring_next(sh, t, 8);
+        e = sh + 0x28 + i * 0x10;
+        if (newest) {
+            put32(e, held);
+            put32(e + 4, held & ~prev);
+            put32(e + 8, prev & ~held);
+            put16(e + 12, (u16)h->circle_x);
+            put16(e + 14, (u16)h->circle_y);
+        } else memcpy(e, last_pad, 0x10);
+
+        i = ring_next(sh + 0xA8, t, 8);
+        e = sh + 0xC8 + i * 8;
+        if (newest) {
+            put16(e, h->touching ? h->touch_x : 0);
+            put16(e + 2, h->touching ? h->touch_y : 0);
+            put32(e + 4, h->touching);
+        } else memcpy(e, last_touch, 8);
+    }
     put32(sh + 0x1C, held);
     put16(sh + 0x20, (u16)h->circle_x);
     put16(sh + 0x22, (u16)h->circle_y);
-    u8 *e = sh + 0x28 + i * 0x10;
-    put32(e, held);
-    put32(e + 4, held & ~prev);
-    put32(e + 8, prev & ~held);
-    put16(e + 12, (u16)h->circle_x);
-    put16(e + 14, (u16)h->circle_y);
-
-    i = ring_next(sh + 0xA8, now, 8);
-    for (int k = 0; k < 2; k++) {
-        e = k ? sh + 0xC0 : sh + 0xC8 + i * 8;
-        put16(e, h->touching ? h->touch_x : 0);
-        put16(e + 2, h->touching ? h->touch_y : 0);
-        put32(e + 4, h->touching);
-    }
+    memcpy(sh + 0xC0, e, 8);   /* the raw touch state: the newest sample */
 
     /* the console lies flat and still: gravity only, no turning */
     static const s16 accel[3] = {0, 0, -512}, gyro[3] = {0, 0, 0};

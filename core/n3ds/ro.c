@@ -158,6 +158,9 @@ static void relocate(n3ds *s, const n3ds_ro_mod *m) {
 
 /* ───────────── the modules ───────────── */
 
+/* Longest symbol name compared whole (mangled C++ names run to a few hundred) */
+#define NAME_MAX_LEN 2048
+
 static int sym_cmp(const void *a, const void *b) {
     return strcmp(((const n3ds_ro_sym *)a)->name, ((const n3ds_ro_sym *)b)->name);
 }
@@ -170,24 +173,43 @@ static void forget_syms(n3ds_ro_mod *m) {
     m->nsyms = 0;
 }
 
-/* Reads a loaded module's named exports into a sorted table, to bind names fast */
+/* Reads a loaded module's named exports into a sorted table, to bind names fast. Names
+ * are kept whole: C++ overloads differ only at the end of names that run past 128. */
 static void read_syms(n3ds *s, n3ds_ro_mod *m) {
     forget_syms(m);
     u32 at = hdr(s, m, H_NEXP), n = hdr(s, m, H_NEXP + 4);
     if (!n || n > 0x10000) return;
     m->syms = calloc(n, sizeof *m->syms);
-    m->strs = calloc(n, 128); /* whole slots go into save states: no stale bytes */
-    if (!m->syms || !m->strs) {
+    u32 *offs = calloc(n, sizeof *offs);
+    size_t used = 0, room = (size_t)n * 64;
+    m->strs = malloc(room);
+    if (!m->syms || !offs || !m->strs) {
+        free(offs);
         forget_syms(m);
         return;
     }
+    char name[NAME_MAX_LEN];
     for (u32 i = 0; i < n; i++) {
-        char *name = m->strs + (size_t)i * 128;
-        rd_str(s, rd(s, at + i * 8), name, 128);
-        m->syms[m->nsyms].name = name;
-        m->syms[m->nsyms].addr = tag_addr(s, m, rd(s, at + i * 8 + 4));
-        m->nsyms++;
+        rd_str(s, rd(s, at + i * 8), name, sizeof name);
+        size_t len = strlen(name) + 1;
+        if (used + len > room) {
+            while (used + len > room) room *= 2;
+            char *grown = realloc(m->strs, room);
+            if (!grown) {
+                free(offs);
+                forget_syms(m);
+                return;
+            }
+            m->strs = grown;
+        }
+        memcpy(m->strs + used, name, len);
+        offs[i] = (u32)used;
+        used += len;
+        m->syms[i].addr = tag_addr(s, m, rd(s, at + i * 8 + 4));
     }
+    for (u32 i = 0; i < n; i++) m->syms[i].name = m->strs + offs[i];
+    free(offs);
+    m->nsyms = (int)n;
     qsort(m->syms, (size_t)m->nsyms, sizeof *m->syms, sym_cmp);
 }
 
@@ -257,7 +279,7 @@ static void bind_named_imports(n3ds *s, const n3ds_ro_mod *m, const n3ds_ro_mod 
     u32 at = hdr(s, m, H_NIMP), n = hdr(s, m, H_NIMP + 4);
     u32 fallback = unresolved(s, m);
     for (u32 i = 0; i < n && i < MAX_CHAIN; i++, at += 8) {
-        char name[128];
+        char name[NAME_MAX_LEN];
         rd_str(s, rd(s, at), name, sizeof name);
         if (only && !find_sym(only, name)) continue;
         u32 v = find_named(s, name, skip);
@@ -563,16 +585,10 @@ void ro_state_save(n3ds *s, n3ds_sw *w) {
     sw_u32(w, (u32)s->ro.count);
     for (int i = 0; i < s->ro.count; i++) {
         const n3ds_ro_mod *m = &s->ro.mods[i];
-        u32 h[14] = {m->va, m->buf, m->size, m->nseg, m->linked, (u32)m->nsyms};
+        u32 h[14] = {m->va, m->buf, m->size, m->nseg, m->linked, 0};   /* 0: names come from memory */
         memcpy(h + 6, m->seg_off, sizeof m->seg_off);
         sw_put(w, h, sizeof h);
         sw_put(w, m->name, sizeof m->name);
-        if (!m->nsyms) continue;
-        sw_put(w, m->strs, (size_t)m->nsyms * 128);
-        for (int k = 0; k < m->nsyms; k++) {
-            u32 e[2] = {(u32)((m->syms[k].name - m->strs) / 128), m->syms[k].addr};
-            sw_put(w, e, sizeof e);
-        }
     }
 }
 
@@ -594,23 +610,11 @@ void ro_state_load(n3ds *s, n3ds_sr *r) {
         memcpy(m->seg_off, h + 6, sizeof m->seg_off);
         sr_take(r, m->name, sizeof m->name);
         m->name[sizeof m->name - 1] = 0;
-        u32 n = h[5];
-        if (!n) continue;
-        m->syms = calloc(n, sizeof *m->syms);
-        m->strs = malloc((size_t)n * 128);
-        if (!m->syms || !m->strs) {
-            r->err = 1;
-            break;
+        /* states from before kept the names in 128-byte slots plus (slot, address) pairs */
+        for (u32 k = 0; k < h[5] && !r->err; k++) {
+            u8 skip[128 + 8];
+            sr_take(r, skip, sizeof skip);
         }
-        sr_take(r, m->strs, (size_t)n * 128);
-        for (u32 k = 0; k < n; k++) m->strs[k * 128 + 127] = 0;
-        for (u32 k = 0; k < n && !r->err; k++) {
-            u32 e[2];
-            sr_take(r, e, sizeof e);
-            if (e[0] >= n) r->err = 1;
-            m->syms[k].name = m->strs + (size_t)(e[0] < n ? e[0] : 0) * 128;
-            m->syms[k].addr = e[1];
-        }
-        m->nsyms = (int)n;
+        if (!r->err) read_syms(s, m);   /* memory is back already: read them from the module */
     }
 }

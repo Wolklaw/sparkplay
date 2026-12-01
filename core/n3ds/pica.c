@@ -460,6 +460,13 @@ static void draw_vertices(n3ds *s, int indexed) {
  * rasterized together at the end, split across threads */
 static void draw(n3ds *s, int indexed) {
     n3ds_pica *p = s->pica;
+    const u32 *r = p->regs;
+    if (s->trace)   /* the target, then the output merger's mode, blend, logic op, alpha
+                     * test, stencil and colour/depth mask registers */
+        n3ds_log(s, "gpu draw%s %u at %08x %ux%u: om %08x %08x %08x %08x %08x %08x %08x",
+                 indexed ? " indexed" : "", r[R_NUM_VERTS], r[0x11D] << 3, r[0x11E] & 0x7FF,
+                 (r[0x11E] >> 12 & 0x3FF) + 1, r[0x100], r[0x101], r[0x102], r[0x103], r[0x104],
+                 r[0x105], r[0x107]);
     p->batching = 1;
     draw_vertices(s, indexed);
     p->batching = 0;

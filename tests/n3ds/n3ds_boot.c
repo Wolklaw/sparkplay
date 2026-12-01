@@ -8,8 +8,9 @@
  * -t logs every system call and request; -s writes both screens at the end to
  * prefix-top.png and prefix-bottom.png; -k holds buttons for 10 frames from the
  * given frame, for example -k 600:start or -k 900:a+up (also zl, zr and the C-stick:
- * cright, cleft, cup, cdown); -T touches the bottom
- * screen for 10 frames, for example -T 900:160,120; -S frame also writes the
+ * cright, cleft, cup, cdown, and the Circle Pad: sright, sleft, sup, sdown); -T touches the bottom
+ * screen for 10 frames (or as many as given after a third colon), for example
+ * -T 900:160,120 or -T 900:160,120:2; -S frame also writes the
  * screens at that frame, to prefix-frame-top.png and prefix-frame-bottom.png;
  * -P loads the game's saves from a file (if it exists) and writes them back at the end;
  * -W writes what the game played to a WAV file; -X saves a state after the given frame;
@@ -194,11 +195,13 @@ static void save_screens(n3ds *s, const char *prefix) {
     }
 }
 
-/* Bit k is key_names[k]; zl and zr are the New 3DS's, cright..cdown push its C-stick */
+/* Bit k is key_names[k]; zl and zr are the New 3DS's, cright..cdown push its C-stick
+ * and sright..sdown the Circle Pad */
 static const char *key_names[] = {"a", "b", "select", "start", "right", "left", "up", "down",
                                    "r", "l", "x", "y", "", "", "zl", "zr", "", "", "", "",
-                                   "", "", "", "", "cright", "cleft", "cup", "cdown"};
-#define CSTICK_KEYS (0xFu << 24)
+                                   "", "", "", "", "cright", "cleft", "cup", "cdown",
+                                   "sright", "sleft", "sup", "sdown"};
+#define STICK_KEYS (0xFFu << 24)
 
 /* "a+up" -> N3DS_KEY_A | N3DS_KEY_UP, or 0 if a name is unknown */
 static u32 parse_keys(const char *p) {
@@ -239,7 +242,7 @@ int main(int argc, char **argv) {
     int ndump = 0;
     static long press_at[MAX_EVENTS], touch_at[MAX_EVENTS], shot_at[MAX_EVENTS];
     static u32 press_keys[MAX_EVENTS];
-    static int touch_x[MAX_EVENTS], touch_y[MAX_EVENTS];
+    static int touch_x[MAX_EVENTS], touch_y[MAX_EVENTS], touch_len[MAX_EVENTS];
     int npress = 0, ntouch = 0, nshot = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) trace = 1;
@@ -274,15 +277,16 @@ int main(int argc, char **argv) {
             press_at[npress] = strtol(argv[++i], &end, 0);
             press_keys[npress] = *end == ':' ? parse_keys(end + 1) : 0;
             if (!press_keys[npress]) {
-                fprintf(stderr, "-k wants frame:buttons, buttons from a b select start right left up down r l x y zl zr cright cleft cup cdown\n");
+                fprintf(stderr, "-k wants frame:buttons, buttons from a b select start right left up down r l x y zl zr cright cleft cup cdown sright sleft sup sdown\n");
                 return 2;
             }
             npress++;
         }
         else if (!strcmp(argv[i], "-T") && i + 1 < argc) {
-            if (sscanf(argv[++i], "%ld:%d,%d", &touch_at[ntouch], &touch_x[ntouch], &touch_y[ntouch]) != 3 ||
-                touch_x[ntouch] < 0 || touch_x[ntouch] >= 320 || touch_y[ntouch] < 0 || touch_y[ntouch] >= 240) {
-                fprintf(stderr, "-T wants frame:x,y inside the 320x240 bottom screen\n");
+            touch_len[ntouch] = 10;
+            if (sscanf(argv[++i], "%ld:%d,%d:%d", &touch_at[ntouch], &touch_x[ntouch], &touch_y[ntouch],
+                       &touch_len[ntouch]) < 3 || touch_len[ntouch] < 1 || touch_x[ntouch] < 0 || touch_x[ntouch] >= 320 || touch_y[ntouch] < 0 || touch_y[ntouch] >= 240) {
+                fprintf(stderr, "-T wants frame:x,y[:frames] inside the 320x240 bottom screen\n");
                 return 2;
             }
             ntouch++;
@@ -376,12 +380,14 @@ int main(int argc, char **argv) {
         u32 keys = 0;
         for (int k = 0; k < npress; k++)
             if (i >= press_at[k] && i < press_at[k] + 10) keys |= press_keys[k];
-        s->hid.buttons = keys & ~CSTICK_KEYS;
+        s->hid.buttons = keys & ~STICK_KEYS;
         s->hid.cstick_x = (s16)(keys & 1u << 24 ? 156 : keys & 1u << 25 ? -156 : 0);
         s->hid.cstick_y = (s16)(keys & 1u << 26 ? 156 : keys & 1u << 27 ? -156 : 0);
+        s->hid.circle_x = (s16)(keys & 1u << 28 ? 156 : keys & 1u << 29 ? -156 : 0);
+        s->hid.circle_y = (s16)(keys & 1u << 30 ? 156 : keys & 1u << 31 ? -156 : 0);
         s->hid.touching = 0;
         for (int k = 0; k < ntouch; k++)
-            if (i >= touch_at[k] && i < touch_at[k] + 10)
+            if (i >= touch_at[k] && i < touch_at[k] + touch_len[k])
                 s->hid.touching = 1, s->hid.touch_x = (u16)touch_x[k], s->hid.touch_y = (u16)touch_y[k];
         n3ds_run_frame(s);
         s16 pcm[4096 * 2];
@@ -447,6 +453,16 @@ int main(int argc, char **argv) {
         const u32 *r = i == s->cur ? s->cpu.r : t->ctx.r;
         printf("  thread %u prio %d core %d %s pc %08x lr %08x sp %08x r0-r3 %08x %08x %08x %08x\n",
                t->id, t->prio, t->core, st[t->state], pc, lr, sp, r[0], r[1], r[2], r[3]);
+        if (t->state == TH_WAIT_SYNC && t->nwait) {   /* what it waits on: kind and object number */
+            static const char *ko[] = {"free", "process", "thread", "event", "mutex", "semaphore",
+                                       "timer", "arbiter", "shmem", "session", "reslimit"};
+            printf("    waits on");
+            for (int k = 0; k < t->nwait && k < 8; k++) {
+                const n3ds_obj *o = &s->objs[t->wait[k]];
+                printf(" %s#%u", o->type < sizeof ko / sizeof ko[0] ? ko[o->type] : "?", t->wait[k]);
+            }
+            printf("\n");
+        }
     }
     for (int d = 0; d < ndump; d++) {
         for (u32 off = 0; off < dump_len[d]; off += 16) {
