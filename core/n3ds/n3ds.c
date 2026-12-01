@@ -4,6 +4,7 @@
  * (timers, timeouts), runs the thread that should run until the next thing is due, and
  * skips ahead when every thread is waiting. */
 #include "n3ds.h"
+#include "aac.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,6 +117,7 @@ void n3ds_destroy(n3ds *s) {
     fs_free(s);
     ro_free(s);
     free(s->font);
+    aac_free(s->audio.aac);
     pica_free(s);
     mem_free(s);
     n3ds_title_free(&s->title);

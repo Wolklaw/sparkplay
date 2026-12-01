@@ -18,3 +18,10 @@ Azahar's full source for the version it ships attached next to the installers
 The 3DS core's system font, `core/n3ds/font/sparkfont.bcfnt`, is drawn from Noto Sans and
 Noto Sans CJK by `tools/make_3ds_font.py`. It is under the SIL Open Font License 1.1, not
 MIT; `core/n3ds/font/LICENSE` has the notices and the license text.
+
+The 3DS core's AAC decoder (`core/n3ds/aac.c`) is Spark Play's own code. Its Huffman
+codebooks and scalefactor band tables (`core/n3ds/aac_tables.c`) are the ISO/IEC 14496-3
+tables, converted by `tests/n3ds/gen_aac_tables.py` from the copies in the JAAD decoder
+(public domain, https://github.com/DV8FromTheWorld/JAADec) and checked against the
+PacketVideo AAC decoder's copies (Apache-2.0, from the Android Open Source Project). No
+code from either is used.

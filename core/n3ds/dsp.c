@@ -15,8 +15,10 @@
 #include "n3ds.h"
 #include <math.h>
 #include <string.h>
+#include "aac.h"
 
 #define PIPE_AUDIO 2
+#define PIPE_BINARY 3             /* the AAC decoder's requests and responses */
 #define IRQ_PIPE 2
 
 /* DSP data memory words map to the ARM at 0x1FF40000 + word * 2 */
@@ -109,9 +111,73 @@ static void irq(n3ds *s, int type, int channel) {
     if (ev) kernel_signal_event(s, ev);
 }
 
+/* The binary pipe carries 32-byte requests to the firmware's AAC decoder:
+ *   u16 codec (1 = AAC), u16 command (0 = initialize, 1 = decode, 2 = shut down),
+ *   u32 unused, then for decode: u32 source address, u32 source size (one ADTS frame),
+ *   u32 left and right destination addresses (physical), then a virtual address and a
+ *   sample count we don't need.
+ * The answer is 32 bytes back on the same pipe: the codec and command, a result (0 is
+ * fine), then for decode the sample rate as a code, the channels, the bytes read, two
+ * words left 0 and the samples written per channel. Games we've run only use 48 kHz
+ * (code 0); the other codes follow the AAC rate order and haven't been seen. */
+static u32 aac_rate_code(int hz) {
+    static const int rates[9] = {48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
+    for (u32 i = 0; i < 9; i++) if (rates[i] == hz) return i;
+    return 0;
+}
+
+static void aac_request(n3ds *s, const u8 *req, u32 len) {
+    n3ds_dsp *d = &s->audio;
+    u8 r[32] = {0};
+    u16 cmd;
+    if (len < 4) return;
+    memcpy(r, req, 4);
+    memcpy(&cmd, req + 2, 2);
+    if (cmd == 0 || cmd == 2) {
+        if (d->aac) aac_reset(d->aac);
+    } else if (cmd == 1 && len >= 24) {
+        u32 src, size, dst[2], result = 1, rate = 0, ch = 0, used = 0, samples = 0;
+        memcpy(&src, req + 8, 4);
+        memcpy(&size, req + 12, 4);
+        memcpy(dst, req + 16, 8);
+        if (!d->aac) d->aac = aac_new();
+        const u8 *in = size <= 0x10000 ? mem_phys(s, src, size) : NULL;
+        u8 *out_l = mem_phys(s, dst[0], AAC_FRAME * 2), *out_r = mem_phys(s, dst[1], AAC_FRAME * 2);
+        if (d->aac && in && out_l && out_r) {
+            s16 left[AAC_FRAME], right[AAC_FRAME];
+            aac_info info;
+            int n = aac_decode_adts(d->aac, in, size, left, right, AAC_FRAME, &info);
+            if (n >= 0) {
+                result = 0;
+            } else {   /* a broken frame plays as silence */
+                n = AAC_FRAME;
+                memset(left, 0, sizeof left);
+                memset(right, 0, sizeof right);
+            }
+            memcpy(out_l, left, (size_t)n * 2);
+            memcpy(out_r, right, (size_t)n * 2);
+            rate = aac_rate_code(info.sample_rate);
+            ch = (u32)info.channels;
+            used = info.frame_bytes;
+            samples = (u32)n;
+        }
+        memcpy(r + 4, &result, 4);
+        memcpy(r + 8, &rate, 4);
+        memcpy(r + 12, &ch, 4);
+        memcpy(r + 16, &used, 4);
+        memcpy(r + 28, &samples, 4);
+    }
+    pipe_push(d, PIPE_BINARY, r, sizeof r);
+    irq(s, IRQ_PIPE, PIPE_BINARY);
+}
+
 /* The game wrote to a pipe: the audio pipe takes state commands */
 static void pipe_write(n3ds *s, int pipe, const u8 *data, u32 len) {
     n3ds_dsp *d = &s->audio;
+    if (pipe == PIPE_BINARY) {
+        aac_request(s, data, len);
+        return;
+    }
     if (pipe != PIPE_AUDIO || len < 2) return;
     u16 state;   /* a 16-bit state; the rest of the write is padding */
     memcpy(&state, data, 2);

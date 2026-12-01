@@ -224,6 +224,7 @@ typedef struct {
     n3ds_dsp_src src[N3DS_DSP_SOURCES];
     s16 out[16384 * 2];           /* mixed stereo samples for the frontend (a ring) */
     u32 out_r, out_w;
+    struct aac_dec *aac;          /* the firmware's AAC decoder, made on first use */
 } n3ds_dsp;
 
 /* System settings the game asks cfg for */
