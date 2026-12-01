@@ -7,7 +7,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from typing import Dict, List, Optional
 
 import tkinter as tk
@@ -448,6 +450,12 @@ class Library:
             self.panel.burst(True)
             return
         proc.game_names = " + ".join(g.name for g in games)
+        # Read the game's messages as they come: a pipe holds only 64 KB, and a game that
+        # fills it (Azahar's engine logs a lot) stops dead until someone reads. Only the
+        # last lines are kept, for the message shown if the game ends badly.
+        proc.err_tail = deque(maxlen=40)
+        proc.err_reader = threading.Thread(target=self._drain, args=(proc,), daemon=True)
+        proc.err_reader.start()
         self.procs.append(proc)
         recent = self.settings.setdefault("recent", {})
         for g in games:
@@ -489,13 +497,22 @@ class Library:
         self._launch([g.path, other.path, "--link", "--slots", f"{self.slot},{self.p2_slot}"],
                      [g, other])
 
+    @staticmethod
+    def _drain(proc):
+        try:
+            for line in proc.stderr:
+                proc.err_tail.append(line)
+        except (OSError, ValueError):
+            pass
+
     def _watch(self):
         for proc in list(self.procs):
             code = proc.poll()
             if code is None:
                 continue
             self.procs.remove(proc)
-            err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip() if proc.stderr else ""
+            proc.err_reader.join(timeout=1.0)   # the last lines still on their way
+            err = b"".join(list(proc.err_tail)).decode("utf-8", "replace").strip()
             if code != 0:
                 last = err.splitlines()[-1] if err else f"exit code {code}"
                 self.set_status(f"{proc.game_names}: {last.replace('spark-play: ', '')}", bad=True)
