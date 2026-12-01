@@ -158,6 +158,11 @@ void n3ds_run_frame(n3ds *s) {
         kernel_switch(s, t);
         u64 n = (next - now + s->insn_ticks - 1) / s->insn_ticks;
         arm11_run(&s->cpu, n ? (s64)n : 1);
+        /* The run ends where an interrupt comes in, and the console's kernel clears the
+         * exclusive monitor on its way back. Without that, a game caught between LDREX and
+         * STREX would store over what GSP (or HID, DSP, ...) wrote in shared memory just now:
+         * Ocarina of Time lost a "GPU job done" that way and waited for it forever. */
+        s->cpu.excl_valid = 0;
     }
     hid_update(s);
     gsp_vblank(s);
