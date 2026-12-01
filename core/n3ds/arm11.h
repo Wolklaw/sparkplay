@@ -76,6 +76,8 @@ struct arm11 {
     struct arm11_jit *jit;   /* compiled code (arm11_jit.c), NULL when interpreting */
     u8 *code_pages;   /* per page: bit 0 = the JIT compiled from it, so it is write-protected;
                        * the rest counts how often its code was rewritten */
+    u64 jit_end;      /* while running: ticks the slice ends at (linked blocks check it) */
+    void *jit_link;   /* the jump a block left through, for jit_find to link (or NULL) */
 
     /* the host's floating point state, kept while the guest's is loaded (see vfp.c) */
     _Alignas(16) unsigned char host_fp[64];
@@ -145,6 +147,7 @@ typedef struct {
     u32 key;          /* address | 1 for Thumb */
     u32 n;            /* instructions */
     u32 gen;          /* the page's generation when compiled (see jit_page_written) */
+    const u8 *link;   /* where other blocks jump in directly (it checks page, gen, ticks) */
 } jit_block;
 arm11_jit *jit_new(void);
 void jit_free(arm11_jit *j);

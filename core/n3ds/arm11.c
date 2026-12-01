@@ -1301,6 +1301,8 @@ s64 arm11_run(arm11 *c, s64 n) {
     if (n <= 0) return 0;
     u64 start = c->ticks, end = start + (u64)n;
     c->stop = 0;
+    c->jit_end = end;
+    c->jit_link = NULL;
     vfp_host_enter(c);
     /* ticks counts as it goes, so a hook can read the time mid-run */
     while (c->ticks < end && !c->stop) {

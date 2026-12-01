@@ -44,6 +44,15 @@
 #define MAX_BLOCKS (1u << 17)    /* half the table, so probes stay short */
 #define MAX_INSNS 64
 #define MAX_SLOW (MAX_INSNS + 4)
+#define FAST_BITS 12             /* the table compiled code looks branch targets up in */
+/* An empty fast entry. Compiled code only looks up keys it masked (ARM: pc & ~3, Thumb:
+ * pc | 1), so it never asks for a key ending in binary 10. */
+#define FAST_NONE 0xFFFFFFFEu
+
+typedef struct {
+    u32 key, pad;
+    const u8 *link;
+} fast_entry;
 
 struct arm11_jit {
     u8 *rw, *rx;          /* the same memory, written through rw and run through rx */
@@ -54,7 +63,11 @@ struct arm11_jit {
     int verify;
     u8 *copies;           /* verify mode: each block's guest bytes */
     u32 *gen;             /* per page: bumped when its code is rewritten */
+    fast_entry *fast;     /* key -> link entry, for branches to an address in a register */
+    u64 seen_flushes;     /* stat_flushes when jit_find last returned: a link is only
+                           * patched in if no flush came in between */
     u64 stat_blocks, stat_native, stat_called, stat_flushes, stat_stale, stat_written;
+    u64 stat_linked;
 };
 
 /* A page whose code was rewritten this often is interpreted from then on, rather than
@@ -354,6 +367,23 @@ static void leave(J *j, u32 n) {
     epilogue(&j->x);
 }
 
+static void st64(X *x, int r, int base, s32 disp) { em_mem(x, 1, 0, 0x89, 1, r, base, -1, 0, disp); }
+
+/* Leave the block for a guest address known now, n instructions done. The jmp in it
+ * goes to the next line until jit_find links it: then it goes straight into the next
+ * block's link entry, which returns here-less to the dispatcher if it can't run. */
+static void link_exit(J *j, u32 to, u32 n) {
+    X *x = &j->x;
+    flush_ticks(j, n);
+    st_imm(x, RBX, OFF(pc), to);
+    if (!j->j->verify) {   /* verify mode compares guest bytes on every entry */
+        b1(x, 0x48); b1(x, 0x8D); b1(x, 0x15); b4(x, 1);   /* lea rdx, [rip + 1]: the rel32 */
+        b1(x, 0xE9); b4(x, 0);                              /* jmp (patched later) */
+        st64(x, RDX, RBX, OFF(jit_link));
+    }
+    epilogue(x);
+}
+
 static void to_exit1(J *j, int cc) {
     u8 *at = cc < 0 ? jmp32(&j->x) : jcc32(&j->x, cc);
     if (j->nexit1 < (int)(sizeof j->exit1 / sizeof j->exit1[0])) j->exit1[j->nexit1++] = at;
@@ -528,20 +558,41 @@ static void ld_guest(J *j, int r, int n) {
     else ld32(&j->x, r, RBX, GR(n));
 }
 
-/* A load to the pc, value in reg: interworking branch, then leave */
+/* A load to the pc, value in reg (not RCX): interworking branch, then leave. The target
+ * is looked up in the fast table on the way out; a hit jumps into its block's link entry
+ * (rdx = 0: nothing to link), a miss returns to the dispatcher. */
 static void branch_to(J *j, int reg) {
     X *x = &j->x;
+    if (reg == RCX) x->bad = 1;
     test_ri(x, reg, 1);
     u8 *arm = jcc32(x, CC_Z);
     alu_mi(x, 0, ALU_OR, RBX, OFF(cpsr), PSR_T);
     alu_ri(x, ALU_AND, reg, ~1u);
+    mov_rr(x, RCX, reg);
+    alu_ri(x, ALU_OR, RCX, 1);        /* the key: Thumb */
     u8 *done = jmp32(x);
     patch(x, arm, x->p);
     alu_mi(x, 0, ALU_AND, RBX, OFF(cpsr), ~PSR_T);
     alu_ri(x, ALU_AND, reg, ~3u);
+    mov_rr(x, RCX, reg);              /* the key: ARM */
     patch(x, done, x->p);
     st32(x, reg, RBX, OFF(pc));
-    leave(j, j->pend + 1);
+    flush_ticks(j, j->pend + 1);
+    if (!j->j->verify) {
+        em_rr(x, 0, 0, 0x69, 1, RAX, RCX);   /* imul eax, ecx, golden */
+        b4(x, 0x9E3779B1u);
+        shift_ri(x, SH_SHR, RAX, 32 - FAST_BITS);
+        shift64_ri(x, SH_SHL, RAX, 4);
+        mov_ri64(x, RDX, (u64)(uintptr_t)j->j->fast);
+        em_rr(x, 1, 0, 0x01, 1, RAX, RDX);   /* add rdx, rax */
+        em_mem(x, 0, 0, 0x3B, 1, RCX, RDX, -1, 0, 0);   /* cmp ecx, [rdx] */
+        u8 *miss = jcc32(x, CC_NZ);
+        ld64(x, RAX, RDX, 8);
+        alu_rr(x, ALU_XOR, RDX, RDX);
+        b1(x, 0xFF); b1(x, 0xE0);            /* jmp rax */
+        patch(x, miss, x->p);
+    }
+    epilogue(x);
 }
 
 /* ── ARM data processing ── */
@@ -907,8 +958,7 @@ static int arm_branch(J *j, u32 op) {
     u8 *skip = cond_skip(j, op >> 28);
     u32 target = j->pc + 8 + (u32)((s32)(op << 8) >> 6);
     if (op & (1u << 24)) st_imm(x, RBX, GR(14), j->pc + 4);
-    st_imm(x, RBX, OFF(pc), target & ~3u);
-    leave(j, j->pend + 1);
+    link_exit(j, target & ~3u, j->pend + 1);
     patch(x, skip, x->p);
     j->nnative++;
     return 1;
@@ -1056,6 +1106,7 @@ static jit_block *compile(arm11 *c, arm11_jit *jt, u32 pc, int thumb, const u8 *
     b1(x, 0x53);                                          /* push rbx */
     b1(x, 0x48); b1(x, 0x83); b1(x, 0xEC); b1(x, 0x20);   /* sub rsp, 32 */
     mov_rr64(x, RBX, ARG0);
+    u8 *body = x->p;
     st_imm(x, RBX, OFF(branched), 0);
 
     u32 n = 0, a = pc;
@@ -1083,14 +1134,38 @@ static jit_block *compile(arm11 *c, arm11_jit *jt, u32 pc, int thumb, const u8 *
         if ((a & 0xFFF) == 0) break;   /* the page ends */
     }
     /* falling off the end */
+    u32 page = pc >> ARM_PAGE_BITS;
+    u8 *link = NULL;
     if (!x->bad) {
-        st_imm(x, RBX, OFF(pc), a);
-        leave(j, j->pend);
+        link_exit(j, a, j->pend);
         for (int i = 0; i < j->nslow; i++) emit_slow(j, &j->slows[i]);
         if (j->nexit1) {
             for (int i = 0; i < j->nexit1; i++) patch(x, j->exit1[i], x->p);
             leave(j, 1);
         }
+        /* The link entry: another block jumps here with its frame set up, rdx = its jump.
+         * It may run only if the slice has room for all of it and the page still holds
+         * the code it was compiled from; if not, back to the dispatcher (which links the
+         * jump again to whatever it finds). */
+        link = x->p;
+        ld64(x, RAX, RBX, OFF(ticks));
+        b1(x, 0x48); b1(x, 0x05); b4(x, n);                       /* add rax, n */
+        em_mem(x, 1, 0, 0x3B, 1, RAX, RBX, -1, 0, OFF(jit_end));  /* cmp rax, [jit_end] */
+        u8 *f1 = jcc32(x, CC_A);
+        ld64(x, RAX, RBX, OFF(pt));
+        ld64(x, RAX, RAX, (s32)(page * 8));
+        mov_ri64(x, RCX, (u64)(uintptr_t)host);
+        em_rr(x, 1, 0, 0x39, 1, RCX, RAX);                         /* cmp rax, rcx */
+        u8 *f2 = jcc32(x, CC_NZ);
+        mov_ri64(x, RAX, (u64)(uintptr_t)&jt->gen[page]);
+        alu_mi(x, 0, ALU_CMP, RAX, 0, jt->gen[page]);
+        u8 *f3 = jcc32(x, CC_NZ);
+        patch(x, jmp32(x), body);
+        patch(x, f1, x->p);
+        patch(x, f2, x->p);
+        patch(x, f3, x->p);
+        st64(x, RDX, RBX, OFF(jit_link));
+        epilogue(x);
     }
     if (x->bad || jt->nblocks >= MAX_BLOCKS) {
         free(j);
@@ -1102,13 +1177,13 @@ static jit_block *compile(arm11 *c, arm11_jit *jt, u32 pc, int thumb, const u8 *
     b->host = host;
     b->key = pc | (u32)thumb;
     b->n = n;
-    b->gen = jt->gen[pc >> ARM_PAGE_BITS];
+    b->gen = jt->gen[page];
+    b->link = jt->rx + (link - jt->rw);
     exec_sync(jt, jt->rx + jt->used, len);
     jt->used = (jt->used + len + 15) & ~(size_t)15;
     if (jt->copies) {
         memcpy(jt->copies + (size_t)(b - jt->blocks) * MAX_INSNS * 4, host + (pc & 0xFFF), a - pc);
     }
-    u32 page = pc >> ARM_PAGE_BITS;
     if (!(c->code_pages[page] & 1)) {   /* from now on, writes there go to the hook */
         c->code_pages[page] |= 1;
         c->wpt[page] = NULL;
@@ -1137,10 +1212,12 @@ arm11_jit *jit_new(void) {
     j->blocks = calloc(MAX_BLOCKS, sizeof *j->blocks);
     j->table = calloc((size_t)1 << TABLE_BITS, sizeof *j->table);
     j->gen = calloc(ARM_PAGES, sizeof *j->gen);
-    if (!j->blocks || !j->table || !j->gen || exec_alloc(j)) {
+    j->fast = calloc((size_t)1 << FAST_BITS, sizeof *j->fast);
+    if (!j->blocks || !j->table || !j->gen || !j->fast || exec_alloc(j)) {
         jit_free(j);
         return NULL;
     }
+    for (u32 i = 0; i < 1u << FAST_BITS; i++) j->fast[i].key = FAST_NONE;
     return j;
 }
 
@@ -1162,13 +1239,15 @@ void jit_free(arm11_jit *j) {
     if (!j) return;
     if (stats_on())
         fprintf(stderr, "n3ds jit: %llu blocks, %llu native + %llu called instructions, "
-                "%llu flushes, %llu stale, %llu code writes, %llu KB code now\n",
+                "%llu flushes, %llu stale, %llu code writes, %llu links, %llu KB code now\n",
                 (unsigned long long)j->stat_blocks, (unsigned long long)j->stat_native,
                 (unsigned long long)j->stat_called, (unsigned long long)j->stat_flushes,
                 (unsigned long long)j->stat_stale, (unsigned long long)j->stat_written,
+                (unsigned long long)j->stat_linked,
                 (unsigned long long)(j->used >> 10));
     exec_free(j);
     free(j->gen);
+    free(j->fast);
     free(j->blocks);
     free(j->table);
     free(j->copies);
@@ -1180,6 +1259,7 @@ void jit_clear(arm11_jit *j) {
     j->used = 0;
     j->nblocks = 0;
     memset(j->table, 0, ((size_t)1 << TABLE_BITS) * sizeof *j->table);
+    for (u32 i = 0; i < 1u << FAST_BITS; i++) j->fast[i].key = FAST_NONE;
     j->stat_flushes++;
 }
 
@@ -1188,7 +1268,36 @@ void jit_page_written(arm11_jit *j, u32 page) {
     j->stat_written++;
 }
 
+/* Points the jump a block left through (link_exit) at b's link entry */
+static const jit_block *linked(arm11_jit *j, u8 *site, const jit_block *b) {
+    if (site && b && j->stat_flushes == j->seen_flushes) {
+        s32 rel = (s32)(b->link - (site + 4));
+        memcpy(j->rw + (site - j->rx), &rel, 4);
+        exec_sync(j, site, 4);
+        j->stat_linked++;
+    }
+    if (b && !j->verify && b->key != FAST_NONE) {
+        fast_entry *f = &j->fast[(b->key * 0x9E3779B1u) >> (32 - FAST_BITS)];
+        f->key = b->key;
+        f->link = b->link;
+    }
+    j->seen_flushes = j->stat_flushes;
+    return b;
+}
+
+static const jit_block *lookup(arm11 *c, u32 pc, int thumb);
+
 const jit_block *jit_find(arm11 *c, u32 pc, int thumb) {
+    /* a block left through a jump to pc since the last call: link it to pc's block,
+     * unless the code was flushed meanwhile (the jump may be gone) */
+    u8 *site = c->jit_link;
+    c->jit_link = NULL;
+    arm11_jit *j = c->jit;
+    if (j->stat_flushes != j->seen_flushes) site = NULL;
+    return linked(j, site, lookup(c, pc, thumb));
+}
+
+static const jit_block *lookup(arm11 *c, u32 pc, int thumb) {
     arm11_jit *j = c->jit;
     u32 page = pc >> ARM_PAGE_BITS;
     const u8 *host = c->pt[page];
