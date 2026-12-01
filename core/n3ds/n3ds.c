@@ -114,6 +114,7 @@ void n3ds_destroy(n3ds *s) {
     if (!s) return;
     if (s->has_romfs) n3ds_romfs_close(&s->romfs);
     fs_free(s);
+    ro_free(s);
     free(s->font);
     pica_free(s);
     mem_free(s);

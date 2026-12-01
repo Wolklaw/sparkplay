@@ -32,6 +32,8 @@ static const struct {
     {"cfg:u", cfg_service},
     {"cfg:s", cfg_service},
     {"cfg:i", cfg_service},
+    {"ldr:ro", ro_service},
+    {"y2r:u", y2r_service},
     {"fs:file", fs_file_service},   /* sessions fs: hands out, never through srv: */
     {"fs:dir", fs_dir_service},
 };

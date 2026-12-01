@@ -184,6 +184,12 @@ void fs_free(n3ds *s) {
 
 /* ───────────── archives ───────────── */
 
+static u32 rd_le32(const u8 *b, u32 len, u32 at) {
+    u32 v = 0;
+    if (at + 4 <= len) memcpy(&v, b + at, 4);
+    return v;
+}
+
 static u32 archive_open(n3ds *s, u32 id, const u8 *bin, u32 binlen, u64 *handle) {
     int store = -1;
     switch (id) {
@@ -205,7 +211,9 @@ static u32 archive_open(n3ds *s, u32 id, const u8 *bin, u32 binlen, u64 *handle)
         break;
     }
     default:
-        n3ds_log(s, "fs: archive %08x isn't supported yet", id);
+        n3ds_log(s, "fs: archive %08x (path %08x %08x %08x %08x, %u bytes) isn't supported yet", id,
+                 binlen > 0 ? rd_le32(bin, binlen, 0) : 0, rd_le32(bin, binlen, 4),
+                 rd_le32(bin, binlen, 8), rd_le32(bin, binlen, 12), binlen);
         return R_FS_BAD_ARCHIVE;
     }
     for (int i = 0; i < 32; i++)
@@ -504,8 +512,12 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         reply(cmd, id, 1, 0, st ? R_OK : R_FS_BAD_ARCHIVE);
         return;
     }
-    case 0x0845: { /* GetFormatInfo(archive id, path) */
-        n3ds_fs_store *st = store_for(s, cmd[1], 0, 0);
+    case 0x0845: { /* GetFormatInfo(archive id, path type, path size; path) */
+        u32 key = 0;
+        if (cmd[1] == ARCH_EXTSAVEDATA &&
+            !read_path(s, cmd[2], cmd[3], cmd[5], path, sizeof path, bin, &binlen) && binlen >= 8)
+            memcpy(&key, bin + 4, 4);   /* media type, id low, id high */
+        n3ds_fs_store *st = store_for(s, cmd[1], key, 0);
         reply(cmd, id, 5, 0, st && st->exists ? R_OK : R_FS_NOT_FORMATTED);
         cmd[2] = 0x80000;   /* total size */
         cmd[3] = 16;        /* directories */

@@ -215,6 +215,42 @@ typedef struct {
     struct { u32 id; s16 store; u8 used; } arch[32];   /* store -1 = the game's own image */
 } n3ds_fs;
 
+/* ldr:ro, the loader for code modules (CROs) that games bring in while they run */
+#define N3DS_RO_MAX 64
+typedef struct { const char *name; u32 addr; } n3ds_ro_sym;
+typedef struct {
+    u32 va, buf, size;            /* where it's mapped, the game's buffer behind it, bytes */
+    u32 seg_off[8];               /* its segments' offsets before loading, to unload it again */
+    u8 nseg;
+    u8 linked;                    /* its imports are bound and others may bind to it */
+    char name[64];
+    n3ds_ro_sym *syms;            /* its named exports, sorted by name */
+    char *strs;
+    int nsyms;
+} n3ds_ro_mod;
+typedef struct {
+    n3ds_ro_mod mods[N3DS_RO_MAX];   /* [0] is the game's own table (static.crs) once set up */
+    int count;
+} n3ds_ro;
+
+/* y2r:u, the YUV to RGB converter (y2r.c) */
+typedef struct {
+    u32 addr, size;               /* where the game's data is, and how many bytes */
+    s32 unit, gap;                /* moved unit bytes at a time, skipping gap after each */
+} n3ds_y2r_dma;
+typedef struct {
+    u8 in_fmt, out_fmt, rotation, block;
+    u16 width, lines;
+    s16 coef[8];
+    u16 alpha;
+    u8 end_irq;                   /* signal the end event after a conversion */
+    u8 ready;                     /* set up with the defaults */
+    u16 end_event;
+    u16 dither[8];
+    n3ds_y2r_dma in[4];           /* Y, U, V, and YUYV together */
+    n3ds_y2r_dma out;
+} n3ds_y2r;
+
 /* A system service: handles one IPC request in place in cmd (64 words). */
 typedef void (*n3ds_service_fn)(n3ds *s, n3ds_obj *session, u32 *cmd);
 
@@ -265,6 +301,8 @@ struct n3ds {
     char keyboard_text[64];       /* what the software keyboard types (ASCII); "" = a default */
     n3ds_dsp audio;               /* dsp::DSP state; s->dsp is its memory */
     n3ds_cfg cfg;
+    n3ds_ro ro;
+    n3ds_y2r y2r;
     struct n3ds_pica *pica;       /* the GPU (pica.h) */
 
     char service_names[64][12];   /* services the game opened; session -> name */
@@ -361,6 +399,9 @@ void ir_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_update(n3ds *s);   /* end of a frame: the audio frames that went by */
 void cfg_service(n3ds *s, n3ds_obj *session, u32 *cmd);
+void ro_service(n3ds *s, n3ds_obj *session, u32 *cmd);
+void y2r_service(n3ds *s, n3ds_obj *session, u32 *cmd);
+void ro_free(n3ds *s);
 
 /* The GPU (pica*.c) */
 int pica_init(n3ds *s);
