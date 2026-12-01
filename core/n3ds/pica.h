@@ -10,6 +10,7 @@
 
 #include "n3ds.h"
 #include "workers.h"
+#include <math.h>
 
 #define PICA_REGS 0x300
 #define PICA_MAX_THREADS 16   /* the rasterizer splits a draw call across at most this many */
@@ -66,6 +67,10 @@ typedef struct n3ds_pica {
     u32 gs_n;                     /*   so far, run once it holds a full stride */
     pica_vertex gs_vtx[3];        /* vertices placed by SETEMIT and EMIT */
     int gs_warned;
+    /* fixed and variable primitive modes: vertices stored in the geometry shader's float
+     * uniforms so far, and in variable mode the size of the primitive being read (0 while
+     * the next index is its size) */
+    u32 gs_k, gs_size;
 
     u32 light_lut[24][256];
     u32 fog_lut[128];
@@ -88,7 +93,7 @@ typedef struct {
     float pos[3], spot[3];
     float da_bias, da_scale;
     u32 id;
-    int directional, two_sided, spot_on, dist_on;
+    int directional, two_sided, spot_on, dist_on, shadow;
 } pica_light;
 
 typedef struct {
@@ -102,12 +107,15 @@ typedef struct {
     float scale[7];
     u32 fresnel, bump_unit, bump_mode;
     int renorm, clamp_highlights;
+    /* shadows: the selected texture unit's colour scales the lights that use it */
+    int shadow_pri, shadow_sec, shadow_alpha, shadow_invert;
+    u32 shadow_unit;
     const u32 (*lut)[256];
 } pica_lighting;
 
 void pica_light_setup(const n3ds_pica *p, pica_lighting *L);
 void pica_light_fragment(const pica_lighting *L, const float quat[4], const float view[3],
-                         const u8 tex[3][4], u8 pri[4], u8 sec[4]);
+                         const u8 tex[4][4], u8 pri[4], u8 sec[4]);
 
 /* The procedural texture unit, read from the registers once per draw call (pica_proctex.c) */
 #define PROCTEX_LEVELS 4
@@ -130,6 +138,14 @@ void pica_proctex_sample(const pica_proctex *pt, float u, float v, float lod, u8
 
 /* pica.c */
 float pica_f24(u32 v);
+
+/* 1.5.10 half float, as the lighting, proctex and shadow registers hold */
+static inline float pica_f16(u32 v) {
+    v &= 0xFFFF;
+    u32 e = v >> 10 & 31, m = v & 0x3FF;
+    float f = e ? ldexpf((float)(m | 0x400), (int)e - 25) : ldexpf((float)m, -24);
+    return v & 0x8000 ? -f : f;
+}
 void pica_vertex_out(n3ds *s, const pica_vertex *v);   /* primitive assembly */
 
 /* pica_shader.c: runs the vertex shader on inputs v[16], fills out[16] */

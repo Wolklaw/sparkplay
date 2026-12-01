@@ -26,7 +26,7 @@ enum {
     R_OUTMAP_TOTAL = 0x04F, R_OUTMAP_O0 = 0x050,
     R_VSH_INPUT_CFG = 0x2B9, R_VSH_PERM_LO = 0x2BB, R_VSH_PERM_HI = 0x2BC,
     R_VSH_OUTMASK = 0x2BD,
-    R_GEO_CONFIG = 0x229, R_GSH_MISC0 = 0x252, R_GSH_INPUT_CFG = 0x289,
+    R_GEO_CONFIG = 0x229, R_GSH_MISC0 = 0x252, R_GSH_MISC1 = 0x254, R_GSH_INPUT_CFG = 0x289,
     R_GSH_PERM_LO = 0x28B, R_GSH_PERM_HI = 0x28C, R_GSH_OUTMASK = 0x28D,
     R_LIGHT_LUT_INDEX = 0x1C5, R_LIGHT_LUT_DATA = 0x1C8,
     R_FOG_LUT_INDEX = 0x0E6, R_FOG_LUT_DATA = 0x0E8,
@@ -140,28 +140,84 @@ static void gs_emit(void *user, float out[16][4], int vtx, int prim, int inv) {
     else pica_triangle(s, &p->gs_vtx[0], &p->gs_vtx[1], &p->gs_vtx[2]);
 }
 
-/* Point mode: the vertex shader's outputs (each enabled register, in order) fill the
- * geometry shader's input buffer; every `stride` of them, permuted into v0-v15, is one
- * run. Variable-size and fixed-size primitive modes aren't done. */
+/* The geometry shader's three ways of taking vertices (GSH_MISC0 bits 0-1, the modes
+ * picasso's manual describes for its .gsh directive):
+ *
+ *  0 point: the vertex shader's outputs (each enabled register, in order) fill the input
+ *    buffer; every `stride` of them, permuted into v0-v15, is one run.
+ *  1 variable size: each primitive in the index list is preceded by its vertex count N.
+ *    The shader starts with N in all of c0; after it come the first M vertices whole
+ *    (`stride` registers each, M = GSH_MISC1 + 1) and then only the position of the rest.
+ *  2 fixed size: every M vertices (MISC0 bits 8-11, plus 1) are one run, stored whole
+ *    from float uniform c[MISC0 bits 16-23] on.
+ *
+ * In the two uniform modes a vertex's registers are stored in output order. */
+static void gs_run_uniforms(n3ds *s) {
+    n3ds_pica *p = s->pica;
+    float in[16][4] = {{0}};
+    pica_run_gs(p, in, gs_emit, s);
+}
+
 static void gs_feed(n3ds *s, float out[16][4]) {
     n3ds_pica *p = s->pica;
     const u32 *r = p->regs;
-    if (r[R_GSH_MISC0] & 3) {
-        if (!p->gs_warned++)
-            n3ds_log(s, "gpu: geometry shader mode %u isn't done", r[R_GSH_MISC0] & 3);
+    u32 mode = r[R_GSH_MISC0] & 3, stride = (r[R_GSH_INPUT_CFG] & 0xF) + 1, mask = r[R_VSH_OUTMASK];
+    if (mode == 0) {
+        u64 perm = (u64)r[R_GSH_PERM_LO] | (u64)r[R_GSH_PERM_HI] << 32;
+        for (u32 k = 0; k < 16; k++) {
+            if (!(mask >> k & 1)) continue;
+            memcpy(p->gs_in[p->gs_n++], out[k], 16);
+            if (p->gs_n < stride) continue;
+            float in[16][4] = {{0}};
+            for (u32 i = 0; i < stride; i++) memcpy(in[perm >> (i * 4) & 0xF], p->gs_in[i], 16);
+            p->gs_n = 0;
+            pica_run_gs(p, in, gs_emit, s);
+        }
         return;
     }
-    u32 stride = (r[R_GSH_INPUT_CFG] & 0xF) + 1, mask = r[R_VSH_OUTMASK];
-    u64 perm = (u64)r[R_GSH_PERM_LO] | (u64)r[R_GSH_PERM_HI] << 32;
-    for (u32 k = 0; k < 16; k++) {
-        if (!(mask >> k & 1)) continue;
-        memcpy(p->gs_in[p->gs_n++], out[k], 16);
-        if (p->gs_n < stride) continue;
-        float in[16][4] = {{0}};
-        for (u32 i = 0; i < stride; i++) memcpy(in[perm >> (i * 4) & 0xF], p->gs_in[i], 16);
-        p->gs_n = 0;
-        pica_run_gs(p, in, gs_emit, s);
+    if (mode == 3) {
+        if (!p->gs_warned++) n3ds_log(s, "gpu: geometry shader mode 3");
+        return;
     }
+    /* the vertex's registers in output order */
+    float vtx[16][4];
+    u32 n = 0;
+    for (u32 k = 0; k < 16 && n < stride; k++)
+        if (mask >> k & 1) memcpy(vtx[n++], out[k], 16);
+    for (; n < stride; n++) memset(vtx[n], 0, 16);
+    if (mode == 2) {
+        u32 start = r[R_GSH_MISC0] >> 16 & 0xFF, num = (r[R_GSH_MISC0] >> 8 & 0xF) + 1;
+        u32 at = start + p->gs_k * stride;
+        for (u32 i = 0; i < stride && at + i < 96; i++) memcpy(p->gs.f[at + i], vtx[i], 16);
+        if (++p->gs_k < num) return;
+        p->gs_k = 0;
+        gs_run_uniforms(s);
+        return;
+    }
+    /* variable size: the count came first (draw_vertices) */
+    if (!p->gs_size) return;
+    u32 whole = (r[R_GSH_MISC1] & 0xF) + 1;
+    if (p->gs_k < whole) {
+        u32 at = 1 + p->gs_k * stride;
+        for (u32 i = 0; i < stride && at + i < 96; i++) memcpy(p->gs.f[at + i], vtx[i], 16);
+    } else {
+        u32 at = 1 + whole * stride + (p->gs_k - whole);
+        if (at < 96) memcpy(p->gs.f[at], vtx[0], 16);
+    }
+    if (++p->gs_k < p->gs_size) return;
+    p->gs_k = p->gs_size = 0;
+    gs_run_uniforms(s);
+}
+
+/* Variable-size mode reads a count before each primitive from the index list */
+static int gs_variable(const n3ds_pica *p) {
+    return geo_on(p) && (p->regs[R_GSH_MISC0] & 3) == 1;
+}
+
+static void gs_begin_variable(n3ds_pica *p, u32 count) {
+    p->gs_size = count;
+    p->gs_k = 0;
+    for (int c = 0; c < 4; c++) p->gs.f[0][c] = (float)count;
 }
 
 /* Runs the vertex shader on one vertex's attributes and passes the result on */
@@ -220,6 +276,7 @@ static void reset_primitive(n3ds_pica *p) {
     p->nstrip = 0;
     p->strip_odd = 0;
     p->gs_n = 0;
+    p->gs_k = p->gs_size = 0;
 }
 
 static const u32 type_size[4] = {1, 1, 2, 4};
@@ -288,9 +345,14 @@ static void draw_vertices(n3ds *s, int indexed) {
     static pica_vertex cache[CACHE];
     static u8 valid[CACHE];
     memset(valid, 0, sizeof valid);
+    int variable = indexed && gs_variable(p);
     for (u32 i = 0; i < count; i++) {
         u32 idx = first + i;
         if (indexed) idx = wide ? (u32)ib[i * 2] | (u32)ib[i * 2 + 1] << 8 : ib[i];
+        if (variable && !p->gs_size) {
+            if (idx) gs_begin_variable(p, idx);
+            continue;
+        }
         u32 slot = idx % CACHE;
         if (indexed && valid[slot] && tag[slot] == idx) {
             pica_vertex_out(s, &cache[slot]);

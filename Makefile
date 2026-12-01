@@ -79,6 +79,12 @@ build/n3ds_proctex: tests/n3ds/proctex_test.c core/n3ds/pica_proctex.c $(wildcar
 	@mkdir -p build
 	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/proctex_test.c core/n3ds/pica_proctex.c -lm
 
+# Checks the geometry shader's fixed and variable primitive modes: build/n3ds_gs
+n3ds-gs: build/n3ds_gs
+build/n3ds_gs: tests/n3ds/gs_test.c core/n3ds/pica.c core/n3ds/pica_shader.c $(wildcard core/n3ds/*.h)
+	@mkdir -p build
+	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/gs_test.c core/n3ds/pica_shader.c -lm
+
 # Decodes an ADTS AAC file with the core's AAC decoder: build/n3ds_aac in.aac out.raw
 n3ds-aac: build/n3ds_aac
 build/n3ds_aac: tests/n3ds/aac_test.c core/n3ds/aac.c core/n3ds/aac_tables.c $(wildcard core/n3ds/*.h)
@@ -88,4 +94,4 @@ build/n3ds_aac: tests/n3ds/aac_test.c core/n3ds/aac.c core/n3ds/aac_tables.c $(w
 clean:
 	rm -rf build
 
-.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac n3ds-proctex
+.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac n3ds-proctex n3ds-gs

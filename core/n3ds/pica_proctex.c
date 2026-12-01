@@ -35,13 +35,6 @@ enum { T_NOISE = 0, T_RGBMAP = 2, T_ALPHAMAP = 3, T_COLOR = 4, T_COLORDIF = 5 };
 
 static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static float f16(u32 v) {   /* 1.5.10 */
-    v &= 0xFFFF;
-    u32 e = v >> 10 & 31, m = v & 0x3FF;
-    float f = e ? ldexpf((float)(m | 0x400), (int)e - 25) : ldexpf((float)m, -24);
-    return v & 0x8000 ? -f : f;
-}
-
 /* A 128-entry table: 12-bit value (bits 0-11) and a signed 12-bit step to the next
  * entry (bits 12-23), both in units of 1/4095 */
 static void load_table(const u32 *src, pica_ptable *t) {
@@ -71,13 +64,13 @@ void pica_proctex_setup(const n3ds_pica *p, pica_proctex *pt) {
     pt->separate = p0 >> 14 & 1;
     pt->noise = p0 >> 15 & 1;
     pt->shift[0] = p0 >> 16 & 3, pt->shift[1] = p0 >> 18 & 3;
-    pt->bias = f16((p0 >> 20 & 0xFF) | (p4 >> 19 & 0xFF) << 8);
+    pt->bias = pica_f16((p0 >> 20 & 0xFF) | (p4 >> 19 & 0xFF) << 8);
     if (!(pt->bias == pt->bias)) pt->bias = 0;   /* NaN */
     if (pt->noise) {
         pt->ampl[0] = (float)(s16)(r[R_PROCTEX1] & 0xFFFF) / 4096.0f;
         pt->ampl[1] = (float)(s16)(r[R_PROCTEX2] & 0xFFFF) / 4096.0f;
-        pt->phase[0] = f16(r[R_PROCTEX1] >> 16), pt->phase[1] = f16(r[R_PROCTEX2] >> 16);
-        pt->freq[0] = f16(r[R_PROCTEX3]), pt->freq[1] = f16(r[R_PROCTEX3] >> 16);
+        pt->phase[0] = pica_f16(r[R_PROCTEX1] >> 16), pt->phase[1] = pica_f16(r[R_PROCTEX2] >> 16);
+        pt->freq[0] = pica_f16(r[R_PROCTEX3]), pt->freq[1] = pica_f16(r[R_PROCTEX3] >> 16);
         load_table(p->proc_lut[T_NOISE], &pt->noise_lut);
     }
     load_table(p->proc_lut[T_RGBMAP], &pt->rgb_lut);

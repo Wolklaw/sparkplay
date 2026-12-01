@@ -188,6 +188,7 @@ typedef struct {
     float bias;                   /* added to the computed LOD */
     int need_lod;                 /* the level or the filter depends on the LOD */
     int cube;
+    int shadow;                   /* unit 0 only: a shadow map, compared against depth */
     u8 border[4];
 } texunit;
 
@@ -229,6 +230,7 @@ static int get_texture(n3ds *s, int u, texunit *t) {
     if (t->min_level > t->max_level) t->min_level = t->max_level;
     t->bias = (float)((s32)(lod << 19) >> 19) / 256.0f;
     t->cube = t->type == 1 || t->type == 4;
+    t->shadow = t->type == 2 || t->type == 4;
     int faces = t->cube ? 6 : 1;
     for (int f = 0; f < faces; f++) {
         u32 addr = r[b + 4];
@@ -374,6 +376,85 @@ static int tex_coord(const texunit *t, int u, u32 texcfg, const float *at, int f
         *tu = at[PV_TC2], *tv = at[PV_TC2 + 1];
     }
     return 0;
+}
+
+/* ───────────── shadow maps ───────────── */
+
+/* A shadow map texel holds a 24-bit depth and an 8-bit shadow strength (0 = full
+ * shadow, 255 = none), in a buffer whose format is RGBA8 (fincs' public notes). We keep
+ * the depth in R, G, B with R the high byte and the strength in A, and the shadow
+ * rendering below writes the same layout, so both sides agree. */
+static void shadow_texel(const texunit *t, const texlevel *l, int x, int y, u32 *depth, u32 *strength) {
+    u8 c[4];
+    fetch(t, l, x, y, c);
+    *depth = (u32)c[0] << 16 | (u32)c[1] << 8 | c[2];
+    *strength = c[3];
+}
+
+static float shadow_test(const texunit *t, const texlevel *l, int x, int y, u32 z) {
+    u32 d, st;
+    shadow_texel(t, l, x, y, &d, &st);
+    return z > d ? 0.0f : (float)st / 255.0f;
+}
+
+/* How lit (0..1) a fragment at light-space depth z (0..1) is. The bias is taken off the
+ * fragment's depth first, against shadow acne. With linear filtering the four nearest
+ * texels are each compared and the results blended (percentage-closer filtering). */
+static float shadow_lookup(const texunit *t, int face, float u, float v, float z, float bias) {
+    const texlevel *l = &t->lv[face][0];
+    u32 zq = (u32)(clampf(z - bias, 0.0f, 1.0f) * 16777215.0f);
+    float fx = u * (float)l->w, fy = v * (float)l->h;
+    if (!t->mag_linear)
+        return shadow_test(t, l, (int)floorf(fx), (int)floorf(fy), zq);
+    fx -= 0.5f, fy -= 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float ax = fx - (float)x0, ay = fy - (float)y0;
+    float s00 = shadow_test(t, l, x0, y0, zq), s10 = shadow_test(t, l, x0 + 1, y0, zq);
+    float s01 = shadow_test(t, l, x0, y0 + 1, zq), s11 = shadow_test(t, l, x0 + 1, y0 + 1, zq);
+    float top = s00 + (s10 - s00) * ax, bot = s01 + (s11 - s01) * ax;
+    return top + (bot - top) * ay;
+}
+
+/* Unit 0 reading a shadow map: texture coordinate 0 gives u and v, and its w the depth,
+ * with u and v divided by w unless the shadow register (0x08B) says orthographic (bit 0).
+ * A shadow cube map uses (u, v, w) as a direction, with its largest component as the
+ * depth. The bias sits in bits 1-23 of the same register, in units of 2^-24. */
+static void shadow_sample(const texunit *t, const float *at, int persp, float bias, u8 out[4]) {
+    float s = at[PV_TC0], q = at[PV_TC0 + 1], w = at[PV_TC0W], tu, tv, z;
+    int face = 0;
+    if (t->cube) {
+        face = cube_coord(s, q, w, -1, &tu, &tv);
+        z = fmaxf(fabsf(s), fmaxf(fabsf(q), fabsf(w)));
+    } else {
+        if (persp && w != 0) s /= w, q /= w;
+        tu = s, tv = q, z = w;
+    }
+    u8 lit = to_u8(shadow_lookup(t, face, tu, tv, z, bias));
+    out[0] = out[1] = out[2] = out[3] = lit;
+}
+
+/* Shadow rendering (fragment operation mode 3): the colour buffer is the shadow map.
+ * The depth test is always "less" against the stored depth, and only the combiner's
+ * green output counts: zero writes the fragment's depth (a hard shadow), anything else
+ * is a soft shadow's strength, scaled by the penumbra factor 1 / (L + H * z / zref)
+ * with L and H the low and high halves (f16) of register 0x130, and the depth stays.
+ * Blending, write masks and the other tests do not apply (fincs' notes). Keeping the
+ * darker of the old and new strength, so overlapping penumbras don't lighten each
+ * other, is our choice. */
+static void shadow_fragment(const target *t, float pen_l, float pen_h, u32 x, u32 y, float depth, u8 green) {
+    if (!t->color || t->cbpp != 4) return;
+    u8 *cp = t->color + tile_off(x, t->h - 1 - y, t->w) * 4;
+    u32 zref = (u32)cp[1] | (u32)cp[2] << 8 | (u32)cp[3] << 16;
+    u32 z = (u32)(clampf(depth, 0.0f, 1.0f) * 16777215.0f);
+    if (!(z < zref)) return;
+    if (!green) {
+        cp[1] = (u8)z, cp[2] = (u8)(z >> 8), cp[3] = (u8)(z >> 16);
+        return;
+    }
+    float f = pen_l + pen_h * (float)z / (float)zref;
+    float st = f > 0 ? (float)green / f : 255.0f;
+    u8 v = st >= 255.0f ? 255 : (u8)(st + 0.5f);
+    if (v < cp[0]) cp[0] = v;
 }
 
 /* ───────────── colour combiner ───────────── */
@@ -704,6 +785,8 @@ typedef struct {
     float dscale, doff;
     pica_lighting light;
     pica_proctex proc;
+    int shadow_mode, shadow_persp;  /* fragment operation mode 3; shadow lookups divide by w */
+    float shadow_bias, pen_l, pen_h;
     int fog, fog_flip;
     u8 fog_col[3];
     float fog_val[128], fog_diff[128];
@@ -726,6 +809,10 @@ static int rstate_setup(n3ds *s, rstate *rs) {
     rs->sx1 = (int)(r[0x067] & 0x3FF), rs->sy1 = (int)(r[0x067] >> 16 & 0x3FF);
     combiner_setup(p, &rs->comb);
     rs->wbuf = !(r[0x06D] & 1);
+    rs->shadow_mode = (r[0x100] & 3) == 3;
+    rs->pen_l = pica_f16(r[0x130]), rs->pen_h = pica_f16(r[0x130] >> 16);
+    rs->shadow_persp = !(r[0x08B] & 1);
+    rs->shadow_bias = (float)(r[0x08B] & 0xFFFFFE) / 16777216.0f;
     rs->dscale = pica_f24(r[0x04D]), rs->doff = pica_f24(r[0x04E]);
     pica_light_setup(p, &rs->light);
     /* fog: register 0x0E0 bits 0-2 = 5, colour in 0x0E1, and a 128-entry table indexed by
@@ -879,6 +966,10 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
             for (int u = 0; u < 3; u++) {
                 if (!have[u]) continue;
                 const texunit *x = &tex[u];
+                if (x->shadow) {
+                    shadow_sample(x, at, rs->shadow_persp, rs->shadow_bias, src.tex[u]);
+                    continue;
+                }
                 float tu, tv, lod = 0;
                 int face = tex_coord(x, u, texcfg, at, -1, &tu, &tv);
                 if (x->need_lod) {
@@ -908,6 +999,10 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
             }
             u8 col[4];
             combiners(&rs->comb, &src, col);
+            if (rs->shadow_mode) {
+                shadow_fragment(t, rs->pen_l, rs->pen_h, (u32)px, (u32)py, depth, col[1]);
+                continue;
+            }
             if (rs->fog) {
                 float f = fog_factor(rs, depth);
                 for (int k = 0; k < 3; k++)
