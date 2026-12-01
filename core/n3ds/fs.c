@@ -14,6 +14,8 @@
 #define ARCH_SELFNCCH 3
 #define ARCH_SAVEDATA 4
 #define ARCH_EXTSAVEDATA 6
+#define ARCH_SHAREDEXT 7          /* shared extra data, there on every console from the start */
+#define ARCH_SYSDATA 0x2345678A   /* the RomFS of a system data title */
 
 #define R_FS_NOT_FOUND 0xC8804470u
 #define R_FS_EXISTS 0xC82044BEu
@@ -25,7 +27,7 @@
 #define R_FS_TOO_MANY 0xC86044D2u
 
 /* Session state (ses.data): word 0 says what the session is */
-enum { SES_NONE, SES_ROM, SES_NODE, SES_DIR };
+enum { SES_NONE, SES_ROM, SES_NODE, SES_DIR, SES_SYS };
 
 /* Path types in requests */
 enum { PATH_INVALID, PATH_EMPTY, PATH_BINARY, PATH_ASCII, PATH_UTF16 };
@@ -177,9 +179,48 @@ static void store_clear(n3ds_fs_store *st) {
     st->dirty = 1;
 }
 
-void fs_free(n3ds *s) {
+static void stores_free(n3ds *s) {
     for (int i = 0; i < s->fs.nstores; i++) store_clear(&s->fs.stores[i]);
     s->fs.nstores = 0;
+}
+
+void fs_free(n3ds *s) {
+    stores_free(s);
+    for (int i = 0; i < s->fs.nsys; i++) free(s->fs.sys[i].data);
+    s->fs.nsys = 0;
+}
+
+/* ───────────── system data ───────────── */
+
+static u32 le32_at(const u8 *b, u64 at) { u32 v; memcpy(&v, b + at, 4); return v; }
+
+int n3ds_set_system_archive(n3ds *s, u64 title_id, const void *data, u32 size) {
+    const u8 *b = data;
+    u64 romfs = 0, romfs_size = size;
+    if (!s || !b || s->fs.nsys >= 4 || size < 0x200) return -1;
+    if (!memcmp(b + 0x100, "NCCH", 4)) {
+        /* flags[7] bit 2: no crypto; offsets are in media units of 0x200 << flags[6] */
+        if (!(b[0x18F] & 4) || b[0x18D] > 8) return -1;
+        u64 unit = 0x200ull << b[0x18D];
+        romfs = le32_at(b, 0x1B0) * unit;
+        romfs_size = le32_at(b, 0x1B4) * unit;
+        if (!romfs_size || romfs > size || romfs_size > size - romfs) return -1;
+    }
+    /* IVFC: the level 3 partition starts at the master hash's end, rounded to its block */
+    if (romfs_size < 0x60 || memcmp(b + romfs, "IVFC", 4) || le32_at(b, romfs + 4) != 0x10000)
+        return -1;
+    u32 master = le32_at(b, romfs + 0x08), l3_log2 = le32_at(b, romfs + 0x4C);
+    if (l3_log2 < 4 || l3_log2 > 24 || master > romfs_size) return -1;
+    u64 bs = 1ull << l3_log2, l3 = (0x60 + (u64)master + bs - 1) & ~(bs - 1);
+    if (l3 + 0x28 > romfs_size || le32_at(b, romfs + l3) != 0x28) return -1;
+    u8 *copy = malloc(romfs_size - l3);
+    if (!copy) return -1;
+    memcpy(copy, b + romfs + l3, romfs_size - l3);
+    s->fs.sys[s->fs.nsys].title_id = title_id;
+    s->fs.sys[s->fs.nsys].data = copy;
+    s->fs.sys[s->fs.nsys].size = (u32)(romfs_size - l3);
+    s->fs.nsys++;
+    return 0;
 }
 
 /* ───────────── archives ───────────── */
@@ -208,6 +249,25 @@ static u32 archive_open(n3ds *s, u32 id, const u8 *bin, u32 binlen, u64 *handle)
         n3ds_fs_store *st = store_for(s, ARCH_EXTSAVEDATA, key, 0);
         if (!st || !st->exists) return R_FS_EXTDATA_NOT_FOUND;
         store = store_index(s, st);
+        break;
+    }
+    case ARCH_SHAREDEXT: {   /* media type, id low (0xF00000xx), id high */
+        n3ds_fs_store *st = store_for(s, ARCH_SHAREDEXT, rd_le32(bin, binlen, 4), 1);
+        if (!st) return R_FS_TOO_MANY;
+        if (!st->exists) n3ds_log(s, "fs: shared extra data %08x starts empty", st->key);
+        st->exists = 1;
+        store = store_index(s, st);
+        break;
+    }
+    case ARCH_SYSDATA: {   /* a system title's RomFS: title id low, high, media type */
+        u64 tid = (u64)rd_le32(bin, binlen, 4) << 32 | rd_le32(bin, binlen, 0);
+        for (int i = 0; i < s->fs.nsys && store == -1; i++)
+            if (s->fs.sys[i].title_id == tid) store = -2 - i;
+        if (store == -1) {
+            n3ds_log(s, "fs: the game needs system data %016llx, which only a dump from a "
+                     "console can provide", (unsigned long long)tid);
+            return R_FS_NOT_FOUND;
+        }
         break;
     }
     default:
@@ -269,6 +329,22 @@ static u32 open_self(n3ds *s, const u8 *bin, u32 binlen, u32 *handle) {
     o->u.ses.data[2] = (u32)(base >> 32);
     o->u.ses.data[3] = (u32)size;
     o->u.ses.data[4] = (u32)(size >> 32);
+    return R_OK;
+}
+
+/* A system title's RomFS as one file, like open_self */
+static u32 open_sys(n3ds *s, int sys, const u8 *bin, u32 binlen, u32 *handle) {
+    if (rd_le32(bin, binlen, 0) != 0 || binlen < 4) {
+        n3ds_log(s, "fs: system data file type %u isn't supported yet", rd_le32(bin, binlen, 0));
+        return R_FS_NOT_FOUND;
+    }
+    n3ds_obj *o;
+    u32 rc = new_session(s, "fs:file", SES_SYS, handle, &o);
+    if (rc) return rc;
+    o->u.ses.data[1] = (u32)sys;
+    o->u.ses.data[2] = 0;
+    o->u.ses.data[3] = s->fs.sys[sys].size;
+    o->u.ses.data[4] = 0;
     return R_OK;
 }
 
@@ -358,7 +434,9 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         } else if ((rc = archive_open(s, cmd[2], abin, abinlen, &ah)) == R_OK) {
             int a = (int)ah - 1;
             n3ds_fs_store *st = archive_store(s, (u32)ah, 0);
-            rc = st ? open_node(s, st, path, cmd[7], &h) : R_FS_BAD_ARCHIVE;
+            int store = s->fs.arch[a].store;
+            rc = st ? open_node(s, st, path, cmd[7], &h)
+               : store <= -2 ? open_sys(s, -2 - store, bin, binlen, &h) : R_FS_BAD_ARCHIVE;
             s->fs.arch[a].used = 0;
         }
         reply(cmd, id, 1, 2, rc);
@@ -373,6 +451,8 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
             rc = R_FS_BAD_ARCHIVE;
         } else if (read_path(s, cmd[4], cmd[5], cmd[9], path, sizeof path, bin, &binlen)) {
             rc = R_FS_BAD_PATH;
+        } else if (s->fs.arch[a].store <= -2) {
+            rc = open_sys(s, -2 - s->fs.arch[a].store, bin, binlen, &h);
         } else if (s->fs.arch[a].store < 0) {
             rc = open_self(s, bin, binlen, &h);
         } else {
@@ -566,7 +646,7 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
 
 void fs_file_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
     u32 id = cmd[0] >> 16, *d = ses->u.ses.data;
-    int rom = d[0] == SES_ROM;
+    int rom = d[0] == SES_ROM || d[0] == SES_SYS;
     n3ds_fs_node *node = rom ? NULL : session_node(s, ses);
     if (!rom && !node && id != 0x0808) {
         reply(cmd, id, 1, 0, R_FS_NOT_FOUND);
@@ -579,7 +659,9 @@ void fs_file_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         u32 want = cmd[3], va = cmd[5], done = 0;
         if (off < size) {
             if (want > size - off) want = (u32)(size - off);
-            if (rom) {
+            if (d[0] == SES_SYS) {
+                done = d[1] < (u32)s->fs.nsys ? mem_copy_out(s, va, s->fs.sys[d[1]].data + off, want) : 0;
+            } else if (rom) {
                 static u8 chunk[0x10000];
                 u64 base = (u64)d[2] << 32 | d[1];
                 while (done < want) {
@@ -797,12 +879,12 @@ int n3ds_save_set(n3ds *s, const void *data, u32 size) {
     if (!(p = take(b, size, &at, 12))) return -1;
     memcpy(v, p, 12);
     if (v[0] != SAVE_MAGIC || v[1] != 1 || v[2] > 8) return -1;
-    fs_free(s);
+    stores_free(s);
     u32 nst = v[2];
     for (u32 i = 0; i < nst; i++) {
         if (!(p = take(b, size, &at, 28))) goto bad;
         memcpy(v, p, 28);
-        if ((v[0] != ARCH_SAVEDATA && v[0] != ARCH_EXTSAVEDATA) || v[6] > 4096) goto bad;
+        if ((v[0] != ARCH_SAVEDATA && v[0] != ARCH_EXTSAVEDATA && v[0] != ARCH_SHAREDEXT) || v[6] > 4096) goto bad;
         n3ds_fs_store *st = store_for(s, v[0], v[1], 1);
         if (!st || st->exists) goto bad;   /* the same store twice */
         st->exists = 1;
@@ -834,6 +916,6 @@ int n3ds_save_set(n3ds *s, const void *data, u32 size) {
     for (int i = 0; i < s->fs.nstores; i++) s->fs.stores[i].dirty = 0;
     return 0;
 bad:
-    fs_free(s);
+    stores_free(s);
     return -1;
 }

@@ -51,6 +51,29 @@ static int load_font(n3ds *s, const char *path, int required) {
     return bad;
 }
 
+/* -Y titleid:file: a system data title (decrypted .app or bare RomFS) dumped from a console */
+static int load_sysdata(n3ds *s, const char *arg) {
+    char *end;
+    unsigned long long tid = strtoull(arg, &end, 16);
+    if (*end != ':') {
+        fprintf(stderr, "-Y wants titleid:file\n");
+        return 1;
+    }
+    FILE *f = fopen(end + 1, "rb");
+    if (!f) {
+        perror(end + 1);
+        return 1;
+    }
+    u8 *buf = NULL;
+    long n = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+    int bad = n <= 0 || n > 0x10000000 || fseek(f, 0, SEEK_SET) || !(buf = malloc((size_t)n)) ||
+              fread(buf, 1, (size_t)n, f) != (size_t)n || n3ds_set_system_archive(s, tid, buf, (u32)n);
+    free(buf);
+    fclose(f);
+    if (bad) fprintf(stderr, "%s: not a decrypted NCCH or RomFS the core can use\n", end + 1);
+    return bad;
+}
+
 static s64 local_ms(void) {
     time_t now = time(NULL);
     struct tm *lt = localtime(&now);
@@ -174,6 +197,8 @@ int main(int argc, char **argv) {
     const char *shot = NULL;
     const char *font = NULL;
     const char *savefile = NULL;
+    const char *sysdata[4];
+    int nsysdata = 0;
     enum { MAX_DUMPS = 8, MAX_EVENTS = 512 };
     u32 dump_at[MAX_DUMPS], dump_len[MAX_DUMPS];
     int ndump = 0;
@@ -186,6 +211,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "-F") && i + 1 < argc) font = argv[++i];
         else if (!strcmp(argv[i], "-P") && i + 1 < argc) savefile = argv[++i];
+        else if (!strcmp(argv[i], "-Y") && i + 1 < argc && nsysdata < 4) sysdata[nsysdata++] = argv[++i];
         else if ((!strcmp(argv[i], "-m") && ndump == MAX_DUMPS) || (!strcmp(argv[i], "-k") && npress == MAX_EVENTS) ||
                  (!strcmp(argv[i], "-T") && ntouch == MAX_EVENTS) || (!strcmp(argv[i], "-S") && nshot == MAX_EVENTS)) {
             fprintf(stderr, "too many %s options\n", argv[i]);
@@ -224,7 +250,7 @@ int main(int argc, char **argv) {
         else frames = strtol(argv[i], NULL, 0);
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-F font.bcfnt] [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-F font.bcfnt] [-P save] [-Y titleid:file]... [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -239,7 +265,9 @@ int main(int argc, char **argv) {
         fclose(f);
         return 1;
     }
-    if (load_font(s, font ? font : DEFAULT_FONT, font != NULL)) {
+    int bad_sys = 0;
+    for (int i = 0; i < nsysdata; i++) bad_sys |= load_sysdata(s, sysdata[i]);
+    if (bad_sys || load_font(s, font ? font : DEFAULT_FONT, font != NULL)) {
         n3ds_destroy(s);
         fclose(f);
         return 2;
