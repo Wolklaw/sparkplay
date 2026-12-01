@@ -58,6 +58,45 @@ def png_bytes(rgb: bytes, w: int, h: int) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
+def ghost_text(r, x, y, s, colour, scale, ghost=True):
+    """8 px text with the magenta/cyan channel slip behind it."""
+    S = sdl.lib()
+    S.SDL_SetRenderScale(r, scale, scale)
+    b = s.encode("ascii", "replace")
+    if ghost:
+        S.SDL_SetRenderDrawColor(r, *CH_A, 200)
+        S.SDL_RenderDebugText(r, x / scale - 1, y / scale, b)
+        S.SDL_SetRenderDrawColor(r, *CH_B, 200)
+        S.SDL_RenderDebugText(r, x / scale + 1, y / scale, b)
+    S.SDL_SetRenderDrawColor(r, *colour, 255)
+    S.SDL_RenderDebugText(r, x / scale, y / scale, b)
+    S.SDL_SetRenderScale(r, 1, 1)
+
+
+def draw_ui(r, ow: int, oh: int, paused: bool, ff: bool, toast: str, toast_bad: bool,
+            help_lines: List[str]) -> None:
+    """The pause screen, the fast forward mark and the toast, over whatever is drawn."""
+    S = sdl.lib()
+    ui = max(1, min(ow, oh) // 240)          # text scale: 8 px font
+    if paused:
+        S.SDL_SetRenderDrawColor(r, *BG, 215)
+        S.SDL_RenderFillRect(r, C.byref(sdl.FRect(0, 0, ow, oh)))
+        big = ui * 2
+        ghost_text(r, 16 * ui, 16 * ui, "PAUSED", ACCENT, big)
+        y = 16 * ui + 8 * big + 12 * ui
+        for line in help_lines:
+            ghost_text(r, 16 * ui, y, line, TEXT if line else MUTED, ui, ghost=False)
+            y += 11 * ui
+    elif ff:
+        ghost_text(r, ow - 8 * ui * 5, 8 * ui, ">>", ACCENT, ui)
+    if toast:
+        tw = len(toast) * 8 * ui
+        box = sdl.FRect(8 * ui, oh - 26 * ui, tw + 16 * ui, 18 * ui)
+        S.SDL_SetRenderDrawColor(r, *BG, 230)
+        S.SDL_RenderFillRect(r, C.byref(box))
+        ghost_text(r, 16 * ui, oh - 21 * ui, toast, PINK if toast_bad else ACCENT, ui)
+
+
 def backup_save(path: str) -> None:
     """Keep the last five saves a game started with, in saves/backups."""
     if not os.path.exists(path):
@@ -181,19 +220,6 @@ class Player:
         sdl.lib().SDL_SetWindowFullscreen(self.window, self.fullscreen)
 
     # ── drawing ──
-    def _text(self, x, y, s, colour, scale, ghost=True):
-        S, r = sdl.lib(), self.renderer
-        S.SDL_SetRenderScale(r, scale, scale)
-        b = s.encode("ascii", "replace")
-        if ghost:
-            S.SDL_SetRenderDrawColor(r, *CH_A, 200)
-            S.SDL_RenderDebugText(r, x / scale - 1, y / scale, b)
-            S.SDL_SetRenderDrawColor(r, *CH_B, 200)
-            S.SDL_RenderDebugText(r, x / scale + 1, y / scale, b)
-        S.SDL_SetRenderDrawColor(r, *colour, 255)
-        S.SDL_RenderDebugText(r, x / scale, y / scale, b)
-        S.SDL_SetRenderScale(r, 1, 1)
-
     def draw(self, paused: bool, ff: bool):
         S, r = sdl.lib(), self.renderer
         w, h = self.core.width, self.core.height
@@ -209,25 +235,8 @@ class Player:
         S.SDL_SetRenderDrawColor(r, *BG, 255)
         S.SDL_RenderClear(r)
         S.SDL_RenderTexture(r, self.texture, None, C.byref(dst))
-        ui = max(1, min(ow, oh) // 240)          # text scale: 8 px font
-        now = time.monotonic()
-        if paused:
-            S.SDL_SetRenderDrawColor(r, *BG, 215)
-            S.SDL_RenderFillRect(r, C.byref(sdl.FRect(0, 0, ow, oh)))
-            big = ui * 2
-            self._text(16 * ui, 16 * ui, "PAUSED", ACCENT, big)
-            y = 16 * ui + 8 * big + 12 * ui
-            for line in HELP:
-                self._text(16 * ui, y, line, TEXT if line else MUTED, ui, ghost=False)
-                y += 11 * ui
-        elif ff:
-            self._text(ow - 8 * ui * 5, 8 * ui, ">>", ACCENT, ui)
-        if self.toast and now < self.toast_until:
-            tw = len(self.toast) * 8 * ui
-            box = sdl.FRect(8 * ui, oh - 26 * ui, tw + 16 * ui, 18 * ui)
-            S.SDL_SetRenderDrawColor(r, *BG, 230)
-            S.SDL_RenderFillRect(r, C.byref(box))
-            self._text(16 * ui, oh - 21 * ui, self.toast, PINK if self.toast_bad else ACCENT, ui)
+        toast = self.toast if time.monotonic() < self.toast_until else ""
+        draw_ui(r, ow, oh, paused, ff, toast, self.toast_bad, HELP)
         S.SDL_RenderPresent(r)
 
     def close(self):

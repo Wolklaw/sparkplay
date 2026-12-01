@@ -3,8 +3,9 @@
 import json
 import os
 import re
+import sys
 import tempfile
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
@@ -36,6 +37,21 @@ def core_library() -> str:
         if cand and os.path.exists(cand):
             return os.path.abspath(cand)
     raise FileNotFoundError("libsparkcore.so not found; run make in the Spark Play folder")
+
+
+def self_command() -> List[str]:
+    """How to start Spark Play again: the packaged app itself, or python -m sparkplay."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, "-m", "sparkplay"]
+
+
+def self_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if not getattr(sys, "frozen", False):
+        pkg_parent = os.path.dirname(HERE)
+        env["PYTHONPATH"] = pkg_parent + os.pathsep + env.get("PYTHONPATH", "")
+    return env
 
 
 def load_settings() -> Dict[str, Any]:

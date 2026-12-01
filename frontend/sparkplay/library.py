@@ -14,7 +14,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox
 
-from . import APP_NAME, VERSION, core, n3ds, paths
+from . import APP_NAME, VERSION, core, n3ds, paths, retro
 from .shared_widgets import (T, MONO_FAMILIES, Glitch, GlitchPanel, GlitchText, MarkBase,
                              Segmented, Strip, Toggle, WolkButton)
 
@@ -398,8 +398,9 @@ class Library:
         self.l_p2_save.config(text="CONSOLE")
         self.import_btn.set_enabled(False)
         self.l_link.config(text="LOCAL WIRELESS")
-        self.link_desc.config(text="Two windows on two consoles, in one local room. In each "
-                              "window: Multiplayer > Direct Connect > Connect.")
+        self.link_desc.config(text="Two windows on two consoles, in one local room. These open "
+                              "in Azahar's own app; in each window: Multiplayer > Direct "
+                              "Connect > Connect.")
         self.link_btn.set_text("Play together")
         lines = []
         for i in range(1, 5):
@@ -416,14 +417,18 @@ class Library:
                 lines.append(f"{i}  {name:<10}  no save")
         self.d_save.config(text="\n".join(lines))
         problem = None
+        together = None
         if g.info.get("encrypted"):
-            problem = "This dump is encrypted. Azahar only runs decrypted dumps."
-        elif not n3ds.engine():
-            problem = "Azahar isn't built yet. See 3DS in the README."
+            problem = "This dump is encrypted. Only decrypted dumps run."
+        elif not (retro.engine_library() and retro.host_library()):
+            problem = "The 3DS engine isn't built yet. See 3DS in the README."
+        if not problem and not n3ds.engine():
+            together = "Play together needs Azahar's app, which isn't built."
         self.play_btn.set_enabled(problem is None)
-        self.link_btn.set_enabled(problem is None)
-        self.play_hint.config(text=problem or "For a second window, pick another console "
-                              "and press Play again.", fg=T["pink"] if problem else T["dim"])
+        self.link_btn.set_enabled(problem is None and together is None)
+        self.play_hint.config(text=problem or together or "For a second window, pick another "
+                              "console and press Play again.",
+                              fg=T["pink"] if problem else T["dim"])
 
     def set_status(self, text, bad=False):
         self.status.config(text=text, fg=T["pink"] if bad else T["muted"])

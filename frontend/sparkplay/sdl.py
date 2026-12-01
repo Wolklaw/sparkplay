@@ -2,21 +2,32 @@
 not its headers). Values are from SDL3's public headers."""
 
 import ctypes as C
+import os
+import sys
 
 _lib = None
+NAME = "SDL3.dll" if sys.platform == "win32" else "libSDL3.so.0"
+
+
+def path() -> str:
+    """The SDL library to load: a copy next to the app (Windows build), else the system's."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    local = os.path.join(here, NAME)
+    return local if os.path.exists(local) else NAME
 
 
 def lib():
     global _lib
     if _lib is None:
-        _lib = C.CDLL("libSDL3.so.0")
+        _lib = C.CDLL(path())
         _bind(_lib)
     return _lib
 
 
 INIT_AUDIO, INIT_VIDEO, INIT_GAMEPAD = 0x10, 0x20, 0x2000
-WINDOW_RESIZABLE, WINDOW_HIGH_PIXEL_DENSITY = 0x20, 0x2000
+WINDOW_OPENGL, WINDOW_RESIZABLE, WINDOW_HIGH_PIXEL_DENSITY = 0x2, 0x20, 0x2000
 PIXELFORMAT_XRGB8888 = 0x16161804
+PIXELFORMAT_ARGB8888 = 0x16362004
 TEXTUREACCESS_STREAMING = 1
 SCALEMODE_NEAREST = 0
 BLENDMODE_BLEND = 1
@@ -29,6 +40,8 @@ EVENT_WINDOW_FOCUS_GAINED = 0x20E
 EVENT_WINDOW_FOCUS_LOST = 0x20F
 EVENT_WINDOW_CLOSE_REQUESTED = 0x210
 EVENT_KEY_DOWN, EVENT_KEY_UP = 0x300, 0x301
+EVENT_MOUSE_MOTION, EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP = 0x400, 0x401, 0x402
+BUTTON_LEFT = 1
 EVENT_GAMEPAD_AXIS_MOTION = 0x650
 EVENT_GAMEPAD_BUTTON_DOWN, EVENT_GAMEPAD_BUTTON_UP = 0x651, 0x652
 EVENT_GAMEPAD_ADDED, EVENT_GAMEPAD_REMOVED = 0x653, 0x654
@@ -42,6 +55,7 @@ SC = {
     "u": 24, "v": 25, "w": 26, "x": 27, "y": 28, "z": 29,
     "return": 40, "escape": 41, "backspace": 42, "tab": 43, "space": 44,
     "f1": 58, "f2": 59, "f3": 60, "f4": 61, "f5": 62, "f6": 63, "f7": 64, "f8": 65,
+    "1": 30, "2": 31, "3": 32, "4": 33,
     "f9": 66, "f10": 67, "f11": 68, "f12": 69,
     "right": 79, "left": 80, "down": 81, "up": 82,
     "lctrl": 224, "lshift": 225, "lalt": 226, "rctrl": 228, "rshift": 229, "ralt": 230,
@@ -51,13 +65,24 @@ SC_NAME = {v: k for k, v in SC.items()}
 # gamepad buttons and axes
 PAD_SOUTH, PAD_EAST, PAD_WEST, PAD_NORTH = 0, 1, 2, 3
 PAD_BACK, PAD_GUIDE, PAD_START = 4, 5, 6
-PAD_LSHOULDER, PAD_RSHOULDER = 9, 10
+PAD_LSTICK, PAD_RSTICK, PAD_LSHOULDER, PAD_RSHOULDER = 7, 8, 9, 10
 PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT = 11, 12, 13, 14
-AXIS_LEFTX, AXIS_LEFTY, AXIS_LTRIGGER, AXIS_RTRIGGER = 0, 1, 4, 5
+AXIS_LEFTX, AXIS_LEFTY, AXIS_RIGHTX, AXIS_RIGHTY = 0, 1, 2, 3
+AXIS_LTRIGGER, AXIS_RTRIGGER = 4, 5
 
 
 class FRect(C.Structure):
     _fields_ = [("x", C.c_float), ("y", C.c_float), ("w", C.c_float), ("h", C.c_float)]
+
+
+class Rect(C.Structure):
+    _fields_ = [("x", C.c_int), ("y", C.c_int), ("w", C.c_int), ("h", C.c_int)]
+
+
+class Surface(C.Structure):
+    """The start of SDL_Surface (the rest isn't needed)."""
+    _fields_ = [("flags", C.c_uint32), ("format", C.c_uint32), ("w", C.c_int), ("h", C.c_int),
+                ("pitch", C.c_int), ("pixels", C.c_void_p)]
 
 
 class AudioSpec(C.Structure):
@@ -82,11 +107,16 @@ class Event(C.Union):
     def u8(self, off):
         return self.raw[off]
 
+    def f32(self, off):
+        return C.c_float.from_buffer_copy(bytes(self.raw[off:off + 4])).value
+
     # SDL_KeyboardEvent: windowID@16 which@20 scancode@24 key@28 mod@32 raw@34 down@36 repeat@37
     # SDL_WindowEvent: windowID@16 data1@20 data2@24
     # SDL_GamepadButtonEvent: which@16 button@20 down@21
     # SDL_GamepadAxisEvent: which@16 axis@20 value@24
     # SDL_GamepadDeviceEvent: which@16
+    # SDL_MouseMotionEvent: windowID@16 which@20 state@24 x@28 y@32
+    # SDL_MouseButtonEvent: windowID@16 which@20 button@24 down@25 clicks@26 x@28 y@32
 
 
 P = C.c_void_p
@@ -112,6 +142,13 @@ def _bind(L):
     f("SDL_SetWindowMinimumSize", C.c_bool, P, C.c_int, C.c_int)
     f("SDL_SetWindowPosition", C.c_bool, P, C.c_int, C.c_int)
     f("SDL_RaiseWindow", C.c_bool, P)
+    f("SDL_GetWindowSize", C.c_bool, P, C.POINTER(C.c_int), C.POINTER(C.c_int))
+    f("SDL_GetWindowSizeInPixels", C.c_bool, P, C.POINTER(C.c_int), C.POINTER(C.c_int))
+    f("SDL_GetPrimaryDisplay", C.c_uint32)
+    f("SDL_GetDisplayUsableBounds", C.c_bool, C.c_uint32, C.POINTER(Rect))
+    f("SDL_CreateSurface", C.POINTER(Surface), C.c_int, C.c_int, C.c_uint32)
+    f("SDL_DestroySurface", None, C.POINTER(Surface))
+    f("SDL_CreateSoftwareRenderer", P, C.POINTER(Surface))
     f("SDL_CreateRenderer", P, P, C.c_char_p)
     f("SDL_DestroyRenderer", None, P)
     f("SDL_SetRenderVSync", C.c_bool, P, C.c_int)

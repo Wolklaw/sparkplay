@@ -1,10 +1,11 @@
-"""3DS games, run by Azahar (built from source, see README) as a New Nintendo 3DS XL.
+"""3DS games, run as a New Nintendo 3DS XL by the Azahar engine (built from source, see
+README) inside Spark Play's own window (player3ds.py).
 
-Each save slot is its own console: a folder with its own system memory, SD card, console ID,
-MAC address and Azahar settings. Two windows on two consoles can meet in a local multiplayer
-room, which is how 3DS local wireless (trades, battles) is emulated."""
+Each save slot is its own console: a folder with its own system memory, SD card, console ID and
+MAC address. Play Together still uses Azahar's own app, because that is where its local
+multiplayer rooms live: two windows on two consoles meet in a room, which is how 3DS local
+wireless (trades, battles) is emulated."""
 
-import fcntl
 import glob
 import os
 import signal
@@ -76,12 +77,49 @@ def engine() -> Optional[str]:
 
 
 def console_dir(slot: int) -> str:
-    """The folder Azahar runs in for this slot. Azahar uses ./user when it exists."""
+    """The folder for this slot's console."""
     return os.path.join(CONSOLES, f"console{slot}")
 
 
 def user_dir(slot: int) -> str:
-    return os.path.join(console_dir(slot), "user")
+    """The console's system memory and SD card. Spark Play's window keeps them in Azahar/;
+    consoles from before that kept them in user/ until they are next played."""
+    new = os.path.join(console_dir(slot), "Azahar")
+    old = os.path.join(console_dir(slot), "user")
+    return old if not os.path.exists(new) and os.path.isdir(old) else new
+
+
+def adopt_console(slot: int) -> None:
+    """Move an older console's user/ to Azahar/, where the engine looks when it runs inside
+    Spark Play's window. user/ stays as a link to it, because Azahar's own app (Play Together)
+    runs in the console folder and uses ./user."""
+    base = console_dir(slot)
+    new, old = os.path.join(base, "Azahar"), os.path.join(base, "user")
+    os.makedirs(base, exist_ok=True)
+    if os.path.isdir(old) and not os.path.islink(old) and not os.path.exists(new):
+        os.rename(old, new)
+    os.makedirs(new, exist_ok=True)
+    if not os.path.lexists(old) and sys.platform != "win32":
+        os.symlink("Azahar", old)
+
+
+def lock_console(slot: int):
+    """Hold the console for this process (two windows on one console would write the same
+    system memory and SD card). Returns the open lock file, or None if it's in use."""
+    os.makedirs(console_dir(slot), exist_ok=True)
+    fh = open(os.path.join(console_dir(slot), ".in-use"), "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
 
 
 def save_dir(title_id: Optional[int], slot: int) -> Optional[str]:
@@ -249,9 +287,10 @@ def pick_profile(cfg_dir: str, pad: bool, nintendo: bool) -> None:
 
 def prepare_console(slot: int, room: bool = False, pad: Optional[bool] = None,
                     nintendo: bool = True) -> str:
-    """Make sure the console folder exists, runs as a New 3DS, has Spark Play's defaults,
-    uses the controller when one is plugged in, and (for a room) points its Direct Connect at
-    the local room and has a name nobody else in the room has."""
+    """For Azahar's own app: make sure the console folder exists, runs as a New 3DS, has Spark
+    Play's defaults, uses the controller when one is plugged in, and (for a room) points its
+    Direct Connect at the local room and has a name nobody else in the room has."""
+    adopt_console(slot)
     user = user_dir(slot)
     cfg_dir = os.path.join(user, "config")
     os.makedirs(cfg_dir, exist_ok=True)
@@ -324,19 +363,16 @@ def _port_free(port: int) -> bool:
 
 
 def main(roms: List[str], slots: List[int], together: bool) -> int:
-    """Open each game in its own Azahar window, on its own console. With together, start a
-    local room first so the windows can meet (Multiplayer > Direct Connect > Connect)."""
-    exe = engine()
-    if not exe:
-        print("spark-play: Azahar isn't built yet (see README, 3DS)", file=sys.stderr)
-        return 1
+    """Open each game in its own window, on its own console. Alone, games run in Spark Play's
+    window; together, in Azahar's own app, after starting a local room the windows can meet in
+    (Multiplayer > Direct Connect > Connect)."""
     for rom in roms:
         info = sniff(rom)
         if not info:
             print(f"spark-play: {os.path.basename(rom)} isn't a 3DS game file", file=sys.stderr)
             return 2
         if info["encrypted"]:
-            print(f"spark-play: {os.path.basename(rom)} is encrypted; Azahar needs a "
+            print(f"spark-play: {os.path.basename(rom)} is encrypted; Spark Play needs a "
                   "decrypted dump", file=sys.stderr)
             return 2
     while len(slots) < len(roms):
@@ -344,15 +380,18 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
     if len(set(slots[:len(roms)])) != len(roms):
         print("spark-play: each window needs its own console", file=sys.stderr)
         return 2
+    if not together:
+        return play_alone(roms, slots[:len(roms)])
+    exe = engine()
+    if not exe:
+        print("spark-play: Play Together needs Azahar's app, which isn't built yet "
+              "(see README, 3DS)", file=sys.stderr)
+        return 1
 
-    # Two Azahar windows on one console would write the same system memory and SD card.
     locks = []
     for slot in slots[:len(roms)]:
-        os.makedirs(console_dir(slot), exist_ok=True)
-        fh = open(os.path.join(console_dir(slot), ".in-use"), "w")
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        fh = lock_console(slot)
+        if fh is None:
             print(f"spark-play: console {slot} is already running; pick another console",
                   file=sys.stderr)
             return 2
@@ -421,3 +460,18 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
         print(f"spark-play: Azahar exited with code {code}", file=sys.stderr)
     return code
 
+
+
+def play_alone(roms: List[str], slots: List[int]) -> int:
+    """Each game in Spark Play's own window. The engine runs once per process, so every game
+    after the first gets a process of its own."""
+    children = []
+    for rom, slot in list(zip(roms, slots))[1:]:
+        children.append(subprocess.Popen(paths.self_command() + ["play", rom, "--slots",
+                                                                 str(slot)],
+                                         env=paths.self_env(), stdin=subprocess.DEVNULL))
+    from . import player3ds
+    code = player3ds.main(roms[0], slots[0])
+    for p in children:
+        code = code or p.wait()
+    return code
