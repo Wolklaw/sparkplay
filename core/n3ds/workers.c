@@ -2,6 +2,9 @@
  *
  * The helpers wait for a new job number, run their part, and count themselves done.
  * Windows uses its own threads and condition variables; everything else uses pthreads. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* sched_getaffinity */
+#endif
 #include "workers.h"
 #include <stdlib.h>
 
@@ -22,6 +25,9 @@ typedef CONDITION_VARIABLE cond_t;
 #else
 #include <pthread.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 typedef pthread_t thread_t;
 typedef pthread_mutex_t lock_t;
 typedef pthread_cond_t cond_t;
@@ -76,7 +82,14 @@ static int thread_start(thread_t *t, struct helper *h) {
     return *t != NULL;
 }
 static void thread_join(thread_t t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+/* The CPUs this process may run on, which can be fewer than the machine has */
 int workers_cpus(void) {
+    DWORD_PTR mine, all;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) && mine) {
+        int n = 0;
+        for (; mine; mine &= mine - 1) n++;
+        return n;
+    }
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
@@ -85,7 +98,12 @@ int workers_cpus(void) {
 static void *helper_main(void *arg) { helper_loop(arg); return NULL; }
 static int thread_start(thread_t *t, struct helper *h) { return pthread_create(t, NULL, helper_main, h) == 0; }
 static void thread_join(thread_t t) { pthread_join(t, NULL); }
+/* The CPUs this process may run on (taskset, containers), which can be fewer than the machine has */
 int workers_cpus(void) {
+#ifdef __linux__
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0 && CPU_COUNT(&set) > 0) return CPU_COUNT(&set);
+#endif
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 1;
 }
