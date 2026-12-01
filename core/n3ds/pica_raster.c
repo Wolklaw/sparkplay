@@ -70,6 +70,10 @@ static u32 tile_off(u32 x, u32 y, u32 w) {
 
 static const u32 depth_bytes[4] = {2, 0, 3, 4};
 
+/* Render targets number their 16-bit formats RGBA5551 = 2, RGB565 = 3, the other way round
+ * from display transfers, whose numbering pica_encode_color() uses */
+static const u32 target_fmt[5] = {0, 1, 3, 2, 4};
+
 static int get_target(n3ds *s, target *t) {
     const u32 *r = s->pica->regs;
     t->w = r[0x11E] & 0x7FF;
@@ -77,6 +81,7 @@ static int get_target(n3ds *s, target *t) {
     if (t->w < 8 || t->h < 8) return 0;
     t->cfmt = r[0x117] >> 16 & 7;
     if (t->cfmt > 4) return 0;
+    t->cfmt = target_fmt[t->cfmt];
     t->cbpp = pica_color_bytes(t->cfmt);
     t->dfmt = r[0x116] & 3;
     t->dbpp = depth_bytes[t->dfmt];

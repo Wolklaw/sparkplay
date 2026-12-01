@@ -379,8 +379,9 @@ int main(int argc, char **argv) {
         u32 pc = i == s->cur ? s->cpu.pc : t->ctx.pc;
         u32 lr = i == s->cur ? s->cpu.r[14] : t->ctx.r[14];
         u32 sp = i == s->cur ? s->cpu.r[13] : t->ctx.r[13];
-        printf("  thread %u prio %d %s pc %08x lr %08x sp %08x\n", t->id, t->prio, st[t->state],
-               pc, lr, sp);
+        const u32 *r = i == s->cur ? s->cpu.r : t->ctx.r;
+        printf("  thread %u prio %d core %d %s pc %08x lr %08x sp %08x r0-r3 %08x %08x %08x %08x\n",
+               t->id, t->prio, t->core, st[t->state], pc, lr, sp, r[0], r[1], r[2], r[3]);
     }
     for (int d = 0; d < ndump; d++) {
         for (u32 off = 0; off < dump_len[d]; off += 16) {

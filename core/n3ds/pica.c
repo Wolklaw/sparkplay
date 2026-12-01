@@ -472,9 +472,16 @@ static int write_reg(n3ds *s, u32 id, u32 v, u32 bytes, u32 *jump) {
     return id == R_FINALIZE;
 }
 
-/* Runs a command list at physical memory (or a virtual address with va set) */
+/* Runs a command list at physical memory (or a virtual address with va set). Games chain
+ * many lists with the jump registers (one per material is common), so only a list that
+ * jumps around forever, which would hang the real GPU, gets cut off. */
+#define MAX_LIST_HOPS 0x100000
 static void run_list(n3ds *s, u32 addr, u32 size, int va) {
-    for (int hops = 0; hops < 64 && size; hops++) {
+    for (u32 hops = 0; size; hops++) {
+        if (hops == MAX_LIST_HOPS) {
+            n3ds_log(s, "gpu: command list %08x still jumping after %u lists, stopped", addr, hops);
+            return;
+        }
         const u8 *base = va ? mem_host(s, addr, size) : mem_phys(s, addr, size);
         if (!base) {
             n3ds_log(s, "gpu: command list %08x (%u bytes) outside memory", addr, size);

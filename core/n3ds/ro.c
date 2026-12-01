@@ -114,8 +114,12 @@ static void patch(n3ds *s, u32 at, u8 type, u32 value) {
     n3ds_log(s, "ldr:ro: patch type %u not handled", type);
 }
 
-/* Applies one import patch list of module m (it ends at the entry marked last) */
-static void patch_list(n3ds *s, const n3ds_ro_mod *m, u32 list, u32 value) {
+/* Applies one import patch list of module m (it ends at the entry marked last). The
+ * list's first entry records in byte 6 whether a module exported the symbol: games check
+ * that before they start a module and stop if any import is still unresolved. */
+static void patch_list(n3ds *s, const n3ds_ro_mod *m, u32 list, u32 value, int resolved) {
+    u8 flag = resolved ? 1 : 0;
+    mem_copy_out(s, list + 6, &flag, 1);
     for (u32 i = 0; i < MAX_CHAIN; i++, list += 12) {
         u8 e[12];
         if (mem_copy_in(s, e, list, 12) != 12) return;
@@ -236,13 +240,13 @@ static void bind_module_imports(n3ds *s, const n3ds_ro_mod *m, const n3ds_ro_mod
             u32 v = 0;
             if (x && idx < hdr(s, x, H_IEXP + 4)) v = tag_addr(s, x, rd(s, hdr(s, x, H_IEXP) + idx * 4));
             if (!v && x && s->trace) n3ds_log(s, "ldr:ro: %s: %s export %u missing", m->name, name, idx);
-            patch_list(s, m, list, v ? v : fallback);
+            patch_list(s, m, list, v ? v : fallback, v != 0);
         }
         for (u32 k = 0; k < e[4] && k < MAX_CHAIN; k++) {   /* by segment tag */
             u32 tag = rd(s, e[3] + k * 8), list = rd(s, e[3] + k * 8 + 4);
             u32 v = x ? tag_addr(s, x, tag) : 0;
             if (!v && x && s->trace) n3ds_log(s, "ldr:ro: %s: %s tag %08x missing", m->name, name, tag);
-            patch_list(s, m, list, v ? v : fallback);
+            patch_list(s, m, list, v ? v : fallback, v != 0);
         }
     }
 }
@@ -258,7 +262,7 @@ static void bind_named_imports(n3ds *s, const n3ds_ro_mod *m, const n3ds_ro_mod 
         if (only && !find_sym(only, name)) continue;
         u32 v = find_named(s, name, skip);
         if (!v && !only && s->trace) n3ds_log(s, "ldr:ro: %s: %s not exported (-> %08x)", m->name, name, fallback);
-        patch_list(s, m, rd(s, at + 4), v ? v : fallback);
+        patch_list(s, m, rd(s, at + 4), v ? v : fallback, v != 0);
     }
 }
 
