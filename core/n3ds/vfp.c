@@ -65,6 +65,25 @@ static void apply_fpscr(arm11 *c) {
  * is flushed sets only UFC on ARM, while x86 also raises inexact, so this runs after every
  * element of a VFP operation to keep the two apart. */
 static void sync_flags(arm11 *c) {
+#ifdef HAVE_MXCSR
+    /* straight from MXCSR: fetestexcept and feclearexcept also go through the x87 state,
+     * which costs far more and which nothing here uses. The host's flags are only cleared
+     * when a flushed result has to be kept apart from the next one: the others map to
+     * FPSCR's sticky flags the same way however often they're read. */
+    u32 m = _mm_getcsr();
+    if (!(m & 0x3D)) return;
+    if (m & 0x01) c->fpscr |= IOC;
+    if (m & 0x04) c->fpscr |= DZC;
+    if (m & 0x08) c->fpscr |= OFC;
+    if (m & 0x10) {
+        c->fpscr |= UFC;
+        if (c->fpscr & FPSCR_FZ) {
+            _mm_setcsr(m & ~0x3Fu);
+            return;
+        }
+    }
+    if (m & 0x20) c->fpscr |= IXC;
+#else
     int e = fetestexcept(FE_ALL_EXCEPT);
     if (!e) return;
     if (e & FE_INVALID) c->fpscr |= IOC;
@@ -73,6 +92,7 @@ static void sync_flags(arm11 *c) {
     if (e & FE_UNDERFLOW) c->fpscr |= UFC;
     if ((e & FE_INEXACT) && !((e & FE_UNDERFLOW) && (c->fpscr & FPSCR_FZ))) c->fpscr |= IXC;
     feclearexcept(FE_ALL_EXCEPT);
+#endif
 }
 
 void vfp_host_enter(arm11 *c) {
@@ -179,13 +199,22 @@ static double calc64(int op, double x, double y) {
         fesetexceptflag(&saved_, FE_ALL_EXCEPT);                                     \
         (type)t_; })
 
+/* where sync_flags looks for them (glibc raises these two in the x87 status word) */
+static void raise_tiny(void) {
+#ifdef HAVE_MXCSR
+    _mm_setcsr(_mm_getcsr() | 0x30u);
+#else
+    feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+#endif
+}
+
 static u32 tiny_rounded_up32(arm11 *c, u32 r) {
-    feraiseexcept(FE_UNDERFLOW | FE_INEXACT);   /* sync_flags: UFC, and IXC unless FZ */
+    raise_tiny();   /* sync_flags: UFC, and IXC unless FZ */
     return (c->fpscr & FPSCR_FZ) ? r & 0x80000000u : r;
 }
 
 static u64 tiny_rounded_up64(arm11 *c, u64 r) {
-    feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
+    raise_tiny();
     return (c->fpscr & FPSCR_FZ) ? r & 0x8000000000000000ull : r;
 }
 
