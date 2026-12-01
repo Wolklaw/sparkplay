@@ -165,6 +165,11 @@ int main(int argc, char **argv) {
            s->app_used / 1024, secs);
     printf("gpu: %llu draws, %llu triangles\n", (unsigned long long)s->pica->draws,
            (unsigned long long)s->pica->triangles);
+    for (int scr = 0; scr < 2; scr++) {
+        const u32 *fb = s->gsp.fb[scr];
+        printf("%s framebuffer: %08x, stride %u, format %u\n", scr ? "bottom" : "top", fb[1],
+               fb[3], fb[4] & 7);
+    }
     if (shot) save_screens(s, shot);
     for (int i = 0; i < N3DS_MAX_THREADS; i++) {
         n3ds_thread *t = &s->threads[i];

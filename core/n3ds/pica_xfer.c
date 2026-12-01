@@ -141,12 +141,10 @@ void pica_texture_copy(n3ds *s, const u32 *c) {
         u32 n = size - done;
         if (n > iw - il) n = iw - il;
         if (n > ow - ol) n = ow - ol;
-        u8 *a = mem_host(s, ip, n), *b = mem_host(s, op, n);
-        if (!a || !b) {
+        if (mem_move(s, op, ip, n) < n) {
             n3ds_log(s, "gpu: texture copy %08x -> %08x outside memory", c[1], c[2]);
             return;
         }
-        memmove(b, a, n);
         done += n, ip += n, op += n, il += n, ol += n;
         if (il == iw) ip += ig, il = 0;
         if (ol == ow) op += og, ol = 0;

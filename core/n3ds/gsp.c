@@ -132,9 +132,10 @@ static void run_command(n3ds *s, const u32 *c) {
         n3ds_log(s, "gpu command %02x %08x %08x %08x %08x %08x %08x %08x", c[0] & 0xFF, c[1],
                  c[2], c[3], c[4], c[5], c[6], c[7]);
     switch (c[0] & 0xFF) {
-    case 0x00: { /* RequestDma: source, destination, size */
-        u8 *src = mem_host(s, c[1], c[3]), *dst = mem_host(s, c[2], c[3]);
-        if (src && dst && c[3]) memmove(dst, src, c[3]);
+    case 0x00: { /* RequestDma: source, destination, size. The source is often the
+                  * ordinary heap, whose pages need not sit together on the host. */
+        if (c[3] && mem_move(s, c[2], c[1], c[3]) < c[3])
+            n3ds_log(s, "gpu: dma %08x -> %08x (%x bytes) outside memory", c[1], c[2], c[3]);
         interrupt_later(s, IRQ_DMA);
         return;
     }

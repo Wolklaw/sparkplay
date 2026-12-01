@@ -221,7 +221,7 @@ static void fetch(const texunit *t, int x, int y, u8 c[4]) {
         memcpy(c, t->border, 4);
         return;
     }
-    texel(t->data, t->fmt, (u32)x, (u32)y, t->w, c);
+    texel(t->data, t->fmt, (u32)x, t->h - 1 - (u32)y, t->w, c);
 }
 
 static void sample(const texunit *t, float u, float v, u8 out[4]) {
@@ -444,7 +444,7 @@ static void fragment(n3ds_pica *p, const target *t, u32 x, u32 y, float depth, c
     u32 at = r[0x104];
     if (at & 1 && !test(at >> 4, col[3], at >> 8 & 0xFF)) return;
 
-    u32 off = tile_off(x, y, t->w);
+    u32 off = tile_off(x, t->h - 1 - y, t->w);
     u8 *dp = t->depth ? t->depth + off * t->dbpp : NULL;
     u32 dmax = t->dfmt == 0 ? 0xFFFF : 0xFFFFFF;
     u32 z = (u32)(clampf(depth, 0.0f, 1.0f) * (float)dmax);

@@ -359,5 +359,6 @@ int n3ds_screen(n3ds *s, int screen, u8 *rgb);
  * (short if the game's buffer runs into unmapped memory) */
 u32 mem_copy_out(n3ds *s, u32 va, const void *src, u32 len);
 u32 mem_copy_in(n3ds *s, void *dst, u32 va, u32 len);
+u32 mem_move(n3ds *s, u32 dst, u32 src, u32 len);   /* inside the game's memory */
 
 #endif

@@ -79,6 +79,21 @@ u32 mem_copy_in(n3ds *s, void *dst, u32 va, u32 len) {
     return done;
 }
 
+u32 mem_move(n3ds *s, u32 dst, u32 src, u32 len) {
+    u32 done = 0;
+    while (done < len) {
+        u32 a = PAGE - ((src + done) & (PAGE - 1)), b = PAGE - ((dst + done) & (PAGE - 1));
+        u32 chunk = a < b ? a : b;
+        if (chunk > len - done) chunk = len - done;
+        const u8 *from = mem_host(s, src + done, chunk);
+        u8 *to = mem_host(s, dst + done, chunk);
+        if (!from || !to) break;
+        memmove(to, from, chunk);
+        done += chunk;
+    }
+    return done;
+}
+
 u8 *mem_phys(n3ds *s, u32 pa, u32 len) {
     u64 end = (u64)pa + len;
     if (pa >= N3DS_FCRAM_PADDR && end <= (u64)N3DS_FCRAM_PADDR + N3DS_FCRAM_SIZE)
