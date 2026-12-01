@@ -125,8 +125,11 @@ void pica_xfer_part(const pica_xfer_job *j, int part, int parts) {
         return;
     }
     u32 sx = j->sx, sy = j->sy, iw = j->iw, ow = j->ow, ib = j->ib, ob = j->ob;
-    u32 y0 = (u32)((u64)j->h * (u32)part / (u32)parts), y1 = (u32)((u64)j->h * (u32)(part + 1) / (u32)parts);
+    u32 y0 = 0, y1 = j->h;
+    if (!j->bands)
+        y0 = (u32)((u64)j->h * (u32)part / (u32)parts), y1 = (u32)((u64)j->h * (u32)(part + 1) / (u32)parts);
     for (u32 y = y0; y < y1; y++) {
+        if (j->bands && pica_band_of(j->band0 + (y * sy >> 3), j->bands, parts) != part) continue;
         u32 oy = j->flip ? j->h - 1 - y : y;
         for (u32 x = 0; x < j->w; x++) {
             u32 acc[4] = {0};
@@ -155,11 +158,7 @@ void pica_memory_fill(n3ds *s, u32 start, u32 value, u32 end, u32 control) {
     pica_queue_fill(s, &f);
 }
 
-/* One thread's share of a fill: a run of whole values (12 bytes is a multiple of each) */
-void pica_fill_part(const pica_fill_job *f, int part, int parts) {
-    u32 units = f->n / 12;
-    u32 a = (u32)((u64)units * (u32)part / (u32)parts) * 12;
-    u32 b = part == parts - 1 ? f->n : (u32)((u64)units * (u32)(part + 1) / (u32)parts) * 12;
+static void fill_range(const pica_fill_job *f, u32 a, u32 b) {
     u8 *p = f->p;
     u32 value = f->value;
     if (f->width == 1) {
@@ -176,6 +175,20 @@ void pica_fill_part(const pica_fill_job *f, int part, int parts) {
     } else {
         for (u32 i = a; i + 4 <= b; i += 4) memcpy(p + i, &value, 4);
     }
+}
+
+/* One thread's share of a fill: a run of whole values (12 bytes is a multiple of each),
+ * or the render target's tile rows that thread draws */
+void pica_fill_part(const pica_fill_job *f, int part, int parts) {
+    if (f->bands) {
+        for (u32 m = 0; m < f->bands; m++)
+            if (pica_band_of(m, f->bands, parts) == part) fill_range(f, m * f->row, (m + 1) * f->row);
+        return;
+    }
+    u32 units = f->n / 12;
+    u32 a = (u32)((u64)units * (u32)part / (u32)parts) * 12;
+    u32 b = part == parts - 1 ? f->n : (u32)((u64)units * (u32)(part + 1) / (u32)parts) * 12;
+    fill_range(f, a, b);
 }
 
 /* GX command 4, TextureCopy: input, output, size in bytes, input line width | gap << 16,

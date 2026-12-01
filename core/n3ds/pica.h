@@ -230,11 +230,18 @@ typedef struct {
     u32 sx, sy, w, h;             /* downscale steps, and the size written */
     u32 raw;                      /* bytes, for a raw copy (0 = convert) */
     int flip, tiled;
+    u32 bands, band0;             /* nonzero: the input is in a render target this many
+                                   * tile rows high, from its tile row band0 on, and split
+                                   * between threads the way draws are */
 } pica_xfer_job;
 typedef struct {
     u8 *p;
     u32 n, value, width;          /* width: 0 = 16-bit, 1 = 24-bit, else 32-bit */
+    u32 bands, row;               /* nonzero: a whole render target of that many tile rows
+                                   * of row bytes each, split the way draws are */
 } pica_fill_job;
+/* The thread that draws a render target's memory tile row m (bottom row first) of bands */
+static inline int pica_band_of(u32 m, u32 bands, int parts) { return (int)((bands - 1 - m) % (u32)parts); }
 void pica_xfer_part(const pica_xfer_job *j, int part, int parts);
 void pica_fill_part(const pica_fill_job *j, int part, int parts);
 void pica_queue_xfer(n3ds *s, const pica_xfer_job *j, int solo);

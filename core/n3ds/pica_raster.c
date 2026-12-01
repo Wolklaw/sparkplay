@@ -1143,15 +1143,18 @@ n3ds_workers *pica_workers(n3ds_pica *p) {
  * that keeps every pixel on one thread, in the order the triangles came, so draw calls can
  * overlap freely as long as they only draw. They can't when a job reads what an earlier
  * one may still be writing (a texture rendered just before), writes what an earlier one
- * may still be reading, or writes the same memory laid out differently (another band
- * would own each pixel). The main thread keeps the memory the jobs in flight read and
- * write, and makes such a job exclusive: it starts after every earlier job is done, and
- * later ones wait for it. Transfers and fills, split by rows or bytes, are always
- * exclusive. */
+ * may still be reading, or writes the same memory split another way (another thread
+ * would own each pixel: a different layout, a transfer or fill split by rows or bytes, or
+ * a draw that reads its own target and so runs on one thread). Fills of a whole render
+ * target and transfers out of one split by the target's own tile rows, so they go along
+ * with the draws into it. The main thread keeps the memory the jobs in flight read and
+ * write and which job last did, and a job that clashes starts only once the last job it
+ * clashes with is done; the others go straight on. */
 
 enum { JOB_DRAW, JOB_XFER, JOB_FILL, JOB_PRESENT };
 #define JOB_RING 64
 #define SPANS 32
+#define TARGETS 8
 
 /* A copy of what both screens show at a vblank, for n3ds_screen */
 typedef struct {
@@ -1174,18 +1177,23 @@ typedef struct {
     u32 lut[24][256];             /* the light tables as the draw saw them */
 } gjob;
 
-/* Memory a job reads or writes. Writes keep their layout: two draws share memory safely
- * only with the same start, size and pixel size. */
+/* Memory a job reads or writes, and the last job in flight that did. Banded spans are a
+ * draw's target, split by tile rows: two of them share memory safely with the same start,
+ * size and pixel size, since each pixel stays on the same thread. */
 typedef struct {
     uintptr_t lo, hi;
     u32 w, h, bpp;
+    int banded;
+    u32 job;
 } span;
 
 struct pica_jobs {
     n3ds_stream *stream;          /* NULL with one CPU: jobs run when queued */
     gjob *slot;                   /* JOB_RING of them */
-    span wr[SPANS], rd[SPANS];    /* what the jobs since the last exclusive one touch */
+    span wr[SPANS], rd[SPANS];    /* what the jobs in flight touch */
     int nwr, nrd;
+    span targets[TARGETS];        /* render targets drawn lately, newest first, so fills
+                                   * and transfers of a whole one can split like draws */
     /* Screens as of the last vblanks: present n fills shot[n & 1]; n3ds_screen shows the
      * one before the last, which the GPU has long finished while the game went on */
     u8 *shot[2][2];
@@ -1242,33 +1250,36 @@ static struct pica_jobs *get_jobs(n3ds_pica *p) {
 
 static unsigned take_slot(struct pica_jobs *q) { return q->stream ? stream_slot(q->stream) : 0; }
 
-static void submit(n3ds_pica *p, unsigned slot, int excl) {
-    struct pica_jobs *q = p->jobs;
-    if (excl) q->nwr = q->nrd = 0;   /* nothing before it is in flight once it starts */
-    if (q->stream) stream_push(q->stream, excl);
-    else job_run(p, slot, 0, 1);
-}
-
 /* What a draw reads (its textures, every face and level) and writes (its target) */
 typedef struct {
-    span wr[2], rd[18];
+    span wr[2], rd[19];   /* the depth buffer when only tested, and every texture face */
     int nwr, nrd;
 } draw_spans;
 
 static void spans_of(const rstate *rs, draw_spans *d) {
     const target *t = &rs->t;
     d->nwr = d->nrd = 0;
-    if (t->color)
-        d->wr[d->nwr++] = (span){(uintptr_t)t->color, (uintptr_t)(t->color + t->w * t->h * t->cbpp), t->w, t->h, t->cbpp};
-    if (t->depth)
-        d->wr[d->nwr++] = (span){(uintptr_t)t->depth, (uintptr_t)(t->depth + t->w * t->h * t->dbpp), t->w, t->h, t->dbpp};
+    /* the depth buffer only counts as written when the draw can change it: a pass that
+     * samples its own depth buffer as a texture (with depth writes off) still splits */
+    const u32 *r = rs->fb.r - 0x100;
+    u32 dm = r[0x107], sc = r[0x105];
+    int stencil = (sc & 1) && t->dfmt == 3;
+    int zwrite = ((dm >> 12 & 1) && (rs->fb.depth_write & 2)) || (stencil && (u8)(sc >> 8));
+    int zread = (dm & 1) || stencil;
+    if (t->color && ((dm >> 8 & 0xF) || rs->shadow_mode))
+        d->wr[d->nwr++] = (span){(uintptr_t)t->color, (uintptr_t)(t->color + t->w * t->h * t->cbpp), t->w, t->h, t->cbpp, 1, 0};
+    if (t->depth && (zwrite || zread)) {
+        span z = {(uintptr_t)t->depth, (uintptr_t)(t->depth + t->w * t->h * t->dbpp), t->w, t->h, t->dbpp, 1, 0};
+        if (zwrite) d->wr[d->nwr++] = z;
+        else d->rd[d->nrd++] = z;
+    }
     for (int u = 0; u < 3; u++) {
         if (!rs->have[u]) continue;
         const texunit *x = &rs->tex[u];
         for (int f = 0; f < (x->cube ? 6 : 1); f++) {
             const texlevel *top = &x->lv[f][x->max_level];
             d->rd[d->nrd++] = (span){(uintptr_t)x->lv[f][0].data,
-                                     (uintptr_t)(top->data + level_bytes(top->w, top->h, x->fmt)), 0, 0, 0};
+                                     (uintptr_t)(top->data + level_bytes(top->w, top->h, x->fmt)), 0, 0, 0, 0, 0};
         }
     }
 }
@@ -1281,10 +1292,6 @@ static void guard_spans(n3ds *s, struct pica_jobs *q, const draw_spans *d) {
         mem_guard(s, (const u8 *)d->wr[i].lo, (const u8 *)d->wr[i].hi, GUARD_W, mark);
     for (int i = 0; i < d->nrd; i++)
         mem_guard(s, (const u8 *)d->rd[i].lo, (const u8 *)d->rd[i].hi, GUARD_R, mark);
-}
-
-static void guard_one(n3ds *s, struct pica_jobs *q, const u8 *p, u32 n, int bits) {
-    if (q->stream && n) mem_guard(s, p, p + n, bits, stream_pushed(q->stream));
 }
 
 static int overlaps(const span *a, const span *b) { return a->lo < b->hi && b->lo < a->hi; }
@@ -1301,34 +1308,89 @@ static int reads_own_target(const draw_spans *d) {
     return 0;
 }
 
-static int hazard(const struct pica_jobs *q, const draw_spans *d) {
+static int later(u32 a, u32 b) { return (s32)(a - b) > 0; }
+
+static void need(int *wait, u32 *after, const span *x) {
+    if (!*wait || later(x->job + 1, *after)) *after = x->job + 1;
+    *wait = 1;
+}
+
+/* The earlier jobs in flight a new one clashes with: it waits for the first *after jobs */
+static int clash(const span *a, const span *b) {
+    return overlaps(a, b) && !(a->banded && b->banded && same_layout(a, b));
+}
+
+static int depends(const struct pica_jobs *q, const draw_spans *d, u32 *after) {
+    int wait = 0;
     for (int i = 0; i < d->nrd; i++)
         for (int k = 0; k < q->nwr; k++)
-            if (overlaps(&d->rd[i], &q->wr[k])) return 1;
+            if (clash(&d->rd[i], &q->wr[k])) need(&wait, after, &q->wr[k]);
     for (int i = 0; i < d->nwr; i++) {
         for (int k = 0; k < q->nrd; k++)
-            if (overlaps(&d->wr[i], &q->rd[k])) return 1;
+            if (clash(&d->wr[i], &q->rd[k])) need(&wait, after, &q->rd[k]);
         for (int k = 0; k < q->nwr; k++)
-            if (overlaps(&d->wr[i], &q->wr[k]) && !same_layout(&d->wr[i], &q->wr[k])) return 1;
+            if (clash(&d->wr[i], &q->wr[k])) need(&wait, after, &q->wr[k]);
     }
-    return 0;
+    return wait;
 }
 
-static int add_span(span *list, int *n, const span *x) {
+/* Drops the spans of jobs every thread has finished */
+static void prune(span *list, int *n, u32 done) {
+    int k = 0;
     for (int i = 0; i < *n; i++)
-        if (same_layout(&list[i], x)) return 1;
+        if (later(list[i].job + 1, done)) list[k++] = list[i];
+    *n = k;
+}
+
+/* Same memory, layout and split: the newer job stands for both, as every thread runs
+ * its part of the older one first */
+static int add_span(span *list, int *n, const span *x, u32 job, u32 done) {
+    for (int i = 0; i < *n; i++)
+        if (same_layout(&list[i], x) && list[i].banded == x->banded) {
+            list[i].job = job;
+            return 1;
+        }
+    if (*n == SPANS) prune(list, n, done);
     if (*n == SPANS) return 0;
-    list[(*n)++] = *x;
+    list[*n] = *x;
+    list[(*n)++].job = job;
     return 1;
 }
 
-/* Notes the draw's memory; 0 if the lists are full (it must go exclusive then) */
-static int record(struct pica_jobs *q, const draw_spans *d) {
+static int record(struct pica_jobs *q, const draw_spans *d, u32 job) {
+    u32 done = stream_completed(q->stream);
     for (int i = 0; i < d->nwr; i++)
-        if (!add_span(q->wr, &q->nwr, &d->wr[i])) return 0;
+        if (!add_span(q->wr, &q->nwr, &d->wr[i], job, done)) return 0;
     for (int i = 0; i < d->nrd; i++)
-        if (!add_span(q->rd, &q->nrd, &d->rd[i])) return 0;
+        if (!add_span(q->rd, &q->nrd, &d->rd[i], job, done)) return 0;
     return 1;
+}
+
+/* Hands the filled slot to the threads, after whatever it clashes with */
+static void submit(n3ds *s, unsigned slot, const draw_spans *d) {
+    n3ds_pica *p = s->pica;
+    struct pica_jobs *q = p->jobs;
+    if (!q->stream) {
+        job_run(p, slot, 0, 1);
+        return;
+    }
+    u32 job = stream_pushed(q->stream), after = 0;
+    int wait = depends(q, d, &after);
+    if (!record(q, d, job)) {   /* too much in flight to follow: after all of it, then */
+        q->nwr = q->nrd = 0;
+        record(q, d, job);
+        wait = 1, after = job;
+    }
+    stream_push(q->stream, wait, after);
+    guard_spans(s, q, d);
+}
+
+static void note_target(struct pica_jobs *q, const span *x) {
+    if (!x->banded) return;
+    int i = 0;
+    while (i < TARGETS - 1 && !same_layout(&q->targets[i], x)) i++;
+    memmove(&q->targets[1], &q->targets[0], (size_t)i * sizeof *q->targets);
+    q->targets[0] = *x;
 }
 
 void pica_flush(n3ds *s) {
@@ -1357,9 +1419,30 @@ void pica_flush(n3ds *s) {
     draw_spans d;
     spans_of(&j->rs, &d);
     j->solo = reads_own_target(&d);
-    int excl = j->solo || hazard(q, &d) || !record(q, &d);
-    submit(p, slot, excl);
-    guard_spans(s, q, &d);
+    if (j->solo)   /* one thread does all of it, so its target isn't split by rows */
+        for (int i = 0; i < d.nwr; i++) d.wr[i].banded = 0;
+    for (int i = 0; i < d.nrd; i++) d.rd[i].banded &= !j->solo;
+    for (int i = 0; i < d.nwr; i++) note_target(q, &d.wr[i]);
+    for (int i = 0; i < d.nrd; i++) note_target(q, &d.rd[i]);
+    submit(s, slot, &d);
+}
+
+/* What a transfer or fill touches: their threads split it by rows or bytes */
+static void add_flat(span *list, int *n, const u8 *p, u32 len) {
+    if (len) list[(*n)++] = (span){(uintptr_t)p, (uintptr_t)(p + len), 0, 0, 0, 0, 0};
+}
+
+/* The render target drawn lately that holds [p, p + len) and starts it on a tile row, if
+ * any. Its tile rows must be whole for a fill or transfer to split them as draws do. */
+static const span *target_of(const struct pica_jobs *q, const u8 *p, u32 len, int whole) {
+    for (int i = 0; i < TARGETS; i++) {
+        const span *x = &q->targets[i];
+        if (!x->h || (x->h & 7) || (uintptr_t)p < x->lo || (uintptr_t)(p + len) > x->hi) continue;
+        if (whole ? x->lo == (uintptr_t)p && x->hi == (uintptr_t)(p + len)
+                  : ((uintptr_t)p - x->lo) % (x->w * 8 * x->bpp) == 0)
+            return x;
+    }
+    return NULL;
 }
 
 void pica_queue_xfer(n3ds *s, const pica_xfer_job *x, int solo) {
@@ -1372,9 +1455,17 @@ void pica_queue_xfer(n3ds *s, const pica_xfer_job *x, int solo) {
     unsigned slot = take_slot(q);
     gjob *j = &q->slot[slot];
     j->kind = JOB_XFER, j->solo = solo, j->u.xfer = *x;
-    submit(p, slot, 1);
-    guard_one(s, q, x->in, x->raw ? x->raw : x->iw * x->ih * x->ib, GUARD_R);
-    guard_one(s, q, x->out, x->raw ? x->raw : x->ow * x->oh * x->ob, GUARD_W);
+    draw_spans d = {.nwr = 0, .nrd = 0};
+    add_flat(d.rd, &d.nrd, x->in, x->raw ? x->raw : x->iw * x->ih * x->ib);
+    add_flat(d.wr, &d.nwr, x->out, x->raw ? x->raw : x->ow * x->oh * x->ob);
+    /* rows of a render target copied out: each thread reads the rows it draws */
+    const span *t = solo || x->raw || x->tiled ? NULL : target_of(q, x->in, x->iw * x->h * x->sy * x->ib, 0);
+    if (t && t->w == x->iw && t->bpp == x->ib) {
+        j->u.xfer.bands = t->h >> 3;
+        j->u.xfer.band0 = (u32)(((uintptr_t)x->in - t->lo) / (t->w * 8 * t->bpp));
+        d.rd[0] = *t, d.rd[0].job = 0;
+    }
+    submit(s, slot, &d);
 }
 
 void pica_queue_fill(n3ds *s, const pica_fill_job *f) {
@@ -1387,8 +1478,16 @@ void pica_queue_fill(n3ds *s, const pica_fill_job *f) {
     unsigned slot = take_slot(q);
     gjob *j = &q->slot[slot];
     j->kind = JOB_FILL, j->solo = 0, j->u.fill = *f;
-    submit(p, slot, 1);
-    guard_one(s, q, f->p, f->n, GUARD_W);
+    draw_spans d = {.nwr = 0, .nrd = 0};
+    add_flat(d.wr, &d.nwr, f->p, f->n);
+    /* clearing a whole render target: each thread clears the rows it draws */
+    const span *t = target_of(q, f->p, f->n, 1);
+    u32 unit = f->width == 0 ? 2 : f->width == 1 ? 3 : 4;
+    if (t && (f->n / (t->h >> 3)) % unit == 0) {
+        j->u.fill.bands = t->h >> 3, j->u.fill.row = f->n / (t->h >> 3);
+        d.wr[0] = *t, d.wr[0].job = 0;
+    }
+    submit(s, slot, &d);
 }
 
 void pica_present(n3ds *s) {
@@ -1409,12 +1508,10 @@ void pica_present(n3ds *s) {
         if (pr->src[k])
             d.rd[d.nrd++] = (span){(uintptr_t)pr->src[k],
                                    (uintptr_t)(pr->src[k] + pr->stride[k] * (pr->cols[k] - 1) +
-                                               240 * pica_color_bytes(pr->fmt[k])), 0, 0, 0};
+                                               240 * pica_color_bytes(pr->fmt[k])), 0, 0, 0, 0, 0};
     }
     j->kind = JOB_PRESENT, j->solo = 0;
-    int excl = hazard(q, &d) || !record(q, &d);
-    submit(p, slot, excl);
-    guard_spans(s, q, &d);
+    submit(s, slot, &d);
     q->shot_mark[b] = pica_job_mark(s);
     q->presents++;
 }

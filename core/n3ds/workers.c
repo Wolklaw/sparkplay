@@ -185,7 +185,8 @@ struct n3ds_stream {
     int parts, started;
     unsigned tail, completed;
     int sleepers, waiters, quit;
-    unsigned char *excl;
+    unsigned char *wait;   /* per slot: the job waits for the first after[slot] jobs */
+    unsigned *after;
     int *done;
     struct sthread { n3ds_stream *st; int part; thread_t thread; } *t;
 };
@@ -237,11 +238,9 @@ static void stream_loop(struct sthread *me) {
             unlock(&st->lock);
         }
         unsigned slot = next % st->ring;
-        int excl = st->excl[slot];
-        if (excl) stream_wait(st, next);
+        if (st->wait[slot]) stream_wait(st, st->after[slot]);
         st->fn(st->ctx, slot, me->part, st->parts);
         stream_finish(st, next);
-        if (excl) stream_wait(st, next + 1);
         next++;
     }
 }
@@ -262,10 +261,11 @@ n3ds_stream *stream_new(int threads, unsigned ring, stream_fn fn, void *ctx) {
     n3ds_stream *st = calloc(1, sizeof *st);
     if (!st) return NULL;
     st->t = calloc((size_t)threads, sizeof *st->t);
-    st->excl = calloc(ring, 1);
+    st->wait = calloc(ring, 1);
+    st->after = calloc(ring, sizeof *st->after);
     st->done = calloc(ring, sizeof *st->done);
-    if (!st->t || !st->excl || !st->done) {
-        free(st->t), free(st->excl), free(st->done), free(st);
+    if (!st->t || !st->wait || !st->after || !st->done) {
+        free(st->t), free(st->wait), free(st->after), free(st->done), free(st);
         return NULL;
     }
     lock_init(&st->lock);
@@ -294,9 +294,10 @@ unsigned stream_slot(n3ds_stream *st) {
     return tail % st->ring;
 }
 
-void stream_push(n3ds_stream *st, int exclusive) {
+void stream_push(n3ds_stream *st, int wait, unsigned after) {
     unsigned tail = LOAD(st->tail), slot = tail % st->ring;
-    st->excl[slot] = (unsigned char)(exclusive != 0);
+    st->wait[slot] = (unsigned char)(wait != 0);
+    st->after[slot] = after;
     STORE(st->done[slot], 0);
     STORE(st->tail, tail + 1);
     if (LOAD(st->sleepers)) {
@@ -329,6 +330,6 @@ void stream_free(n3ds_stream *st) {
     cond_free(&st->work);
     cond_free(&st->idle);
     lock_free(&st->lock);
-    free(st->t), free(st->excl), free(st->done);
+    free(st->t), free(st->wait), free(st->after), free(st->done);
     free(st);
 }
