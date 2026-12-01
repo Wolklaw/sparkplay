@@ -194,10 +194,35 @@ void fs_free(n3ds *s) {
 
 static u32 le32_at(const u8 *b, u64 at) { u32 v; memcpy(&v, b + at, 4); return v; }
 
+/* A title's RomFS, replacing one already there with the same id (so a user's own
+ * dump takes the place of our stand-in at the same index, which states refer to) */
+static int sys_put(n3ds *s, u64 title_id, u8 *data, u32 size) {
+    int i = 0;
+    while (i < s->fs.nsys && s->fs.sys[i].title_id != title_id) i++;
+    if (i == (int)(sizeof s->fs.sys / sizeof s->fs.sys[0])) {
+        free(data);
+        return -1;
+    }
+    if (i == s->fs.nsys) s->fs.nsys++;
+    else free(s->fs.sys[i].data);
+    s->fs.sys[i].title_id = title_id;
+    s->fs.sys[i].data = data;
+    s->fs.sys[i].size = size;
+    return 0;
+}
+
+/* System titles a console always has, as our own stand-ins until the frontend hands
+ * over a dump: the Mii resources (Mario Maker won't start without them) */
+int fs_init(n3ds *s) {
+    u32 size;
+    u8 *res = sysdata_mii_res(&size);
+    return res ? sys_put(s, 0x0004009B00010202ull, res, size) : -1;
+}
+
 int n3ds_set_system_archive(n3ds *s, u64 title_id, const void *data, u32 size) {
     const u8 *b = data;
     u64 romfs = 0, romfs_size = size;
-    if (!s || !b || s->fs.nsys >= 4 || size < 0x200) return -1;
+    if (!s || !b || size < 0x200) return -1;
     if (!memcmp(b + 0x100, "NCCH", 4)) {
         /* flags[7] bit 2: no crypto; offsets are in media units of 0x200 << flags[6] */
         if (!(b[0x18F] & 4) || b[0x18D] > 8) return -1;
@@ -216,11 +241,7 @@ int n3ds_set_system_archive(n3ds *s, u64 title_id, const void *data, u32 size) {
     u8 *copy = malloc(romfs_size - l3);
     if (!copy) return -1;
     memcpy(copy, b + romfs + l3, romfs_size - l3);
-    s->fs.sys[s->fs.nsys].title_id = title_id;
-    s->fs.sys[s->fs.nsys].data = copy;
-    s->fs.sys[s->fs.nsys].size = (u32)(romfs_size - l3);
-    s->fs.nsys++;
-    return 0;
+    return sys_put(s, title_id, copy, (u32)(romfs_size - l3));
 }
 
 /* ───────────── archives ───────────── */
@@ -256,6 +277,20 @@ static u32 archive_open(n3ds *s, u32 id, const u8 *bin, u32 binlen, u64 *handle)
         if (!st) return R_FS_TOO_MANY;
         if (!st->exists) n3ds_log(s, "fs: shared extra data %08x starts empty", st->key);
         st->exists = 1;
+        /* A console keeps its Mii database here, with the owner's Personal Mii in it.
+         * Games read it (Mario Maker stops without one), so a missing one gets ours. */
+        if (st->key == 0xF000000Bu && node_find(st, "/CFL_DB.dat") < 0) {
+            u32 size;
+            u8 *db = sysdata_mii_db(&size);
+            int i = db ? node_add(st, "/CFL_DB.dat", 0) : -1;
+            if (i >= 0 && !node_resize(&st->nodes[i], size)) {
+                memcpy(st->nodes[i].data, db, size);
+                n3ds_log(s, "fs: made a Mii database with a default Personal Mii");
+            } else if (i >= 0) {
+                node_remove(st, i);
+            }
+            free(db);
+        }
         store = store_index(s, st);
         break;
     }
@@ -264,8 +299,8 @@ static u32 archive_open(n3ds *s, u32 id, const u8 *bin, u32 binlen, u64 *handle)
         for (int i = 0; i < s->fs.nsys && store == -1; i++)
             if (s->fs.sys[i].title_id == tid) store = -2 - i;
         if (store == -1) {
-            n3ds_log(s, "fs: the game needs system data %016llx, which only a dump from a "
-                     "console can provide", (unsigned long long)tid);
+            n3ds_log(s, "fs: the game needs system data %016llx, which we have no stand-in "
+                     "for (a dump from a console can provide it)", (unsigned long long)tid);
             return R_FS_NOT_FOUND;
         }
         break;
@@ -381,7 +416,7 @@ static n3ds_fs_node *session_node(n3ds *s, n3ds_obj *ses) {
 
 void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
     u32 id = cmd[0] >> 16;
-    char path[256], path2[256];
+    char path[256] = "", path2[256];
     u8 bin[512];
     u32 binlen = 0;
     switch (id) {
@@ -458,6 +493,7 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         } else {
             rc = open_node(s, &s->fs.stores[s->fs.arch[a].store], path, cmd[6], &h);
         }
+        if (s->trace) n3ds_log(s, "fs: open file \"%s\" flags %u -> %08x", path, cmd[6], rc);
         reply(cmd, id, 1, 2, rc);
         cmd[2] = 0x10;
         cmd[3] = h;
@@ -479,6 +515,12 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
                 rc = R_OUT_OF_MEMORY;
             }
         }
+        /* A console takes real time to allocate a file on its SD card or NAND. Games
+         * show progress while they make many files (Mario Maker's 220 courses) by polling
+         * from another thread; answering at once ends the job between two polls and the
+         * progress bar waits forever. About 1 ms plus 16 MB/s of the file's size. */
+        if (rc == R_OK) s->ipc_busy_ns = 1000000 + (s64)(((u64)cmd[8] << 32 | cmd[7]) * 1000000000ull / (16u << 20));
+        if (s->trace) n3ds_log(s, "fs: create file \"%s\" size %u -> %08x", path, cmd[7], rc);
         reply(cmd, id, 1, 0, rc);
         return;
     }
@@ -492,6 +534,7 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         else if (node_find(st, path) >= 0) rc = R_FS_EXISTS;
         else if (parent_of(path, parent), !dir_exists(st, parent)) rc = R_FS_NOT_FOUND;
         else if (node_add(st, path, 1) < 0) rc = R_OUT_OF_MEMORY;
+        if (s->trace) n3ds_log(s, "fs: create dir \"%s\" -> %08x", path, rc);
         reply(cmd, id, 1, 0, rc);
         return;
     }
@@ -520,6 +563,7 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
             }
         }
         if (rc == R_OK) node_remove(st, i);
+        if (s->trace) n3ds_log(s, "fs: delete %04x \"%s\" -> %08x", id, path, rc);
         reply(cmd, id, 1, 0, rc);
         return;
     }
@@ -569,6 +613,7 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
             o->u.ses.data[2] = path[0] ? (u32)node_find(st, path) : 0xFFFFFFFFu;
             o->u.ses.data[3] = 0;   /* next node to look at */
         }
+        if (s->trace) n3ds_log(s, "fs: open dir \"%s\" -> %08x", path, rc);
         reply(cmd, id, 1, 2, rc);
         cmd[2] = 0x10;
         cmd[3] = h;

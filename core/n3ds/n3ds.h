@@ -274,7 +274,8 @@ typedef struct {
     int nstores;
     struct { u32 id; s16 store; u8 used; } arch[32];   /* store -1 = the game's own image,
                                                            -2 - n = system archive n */
-    struct { u64 title_id; u8 *data; u32 size; } sys[4];   /* system data titles' RomFS */
+    struct { u64 title_id; u8 *data; u32 size; } sys[8];   /* system data titles' RomFS:
+                                                              our stand-ins or a user's dumps */
     int nsys;
 } n3ds_fs;
 
@@ -379,6 +380,9 @@ struct n3ds {
     char service_names[64][12];   /* services the game opened; session -> name */
     int service_count;
 
+    s64 ipc_busy_ns;              /* set by a service during one request: the caller waits this
+                                   * long for the reply, like a slow SD card (always 0 between
+                                   * requests, so states don't keep it) */
     int trace;                    /* log every system call */
     void (*log)(void *user, const char *line);
     void *log_user;
@@ -399,11 +403,13 @@ void n3ds_run_frame(n3ds *s);
  * before the first frame. The core keeps its own copy. Returns 0, or -1 if the data
  * isn't a font it can use (the games that need one then stop when they ask for it). */
 int n3ds_set_shared_font(n3ds *s, const void *data, u32 size);
-/* System data titles some games read (Mii resources, the bad word list, ...): Nintendo's,
- * so Spark Play can't ship them, but a frontend can pass along a dump the user made from
- * their own console. data is the title's content as a decrypted NCCH (.app), or its bare
- * RomFS (starting "IVFC"); the core keeps its own copy. Call before the first frame.
- * Returns 0, or -1 if the data isn't either (or the core already holds four). */
+/* System data titles some games read (Mii resources, the bad word list, ...). The real
+ * ones are Nintendo's, so Spark Play can't ship them; the core has its own stand-in for
+ * the Mii resources, and a frontend can pass along a dump the user made from their own
+ * console, which takes the stand-in's place. data is the title's content as a decrypted
+ * NCCH (.app), or its bare RomFS (starting "IVFC"); the core keeps its own copy. Call
+ * before the first frame. Returns 0, or -1 if the data isn't either (or the core
+ * already holds eight titles). */
 int n3ds_set_system_archive(n3ds *s, u64 title_id, const void *data, u32 size);
 /* Saves: the game's save data and extra data travel as one blob the frontend keeps in a
  * file. n3ds_save_set loads one before the first frame (0, or -1 if it isn't a save
@@ -491,7 +497,12 @@ void apt_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void fs_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void fs_file_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void fs_dir_service(n3ds *s, n3ds_obj *session, u32 *cmd);
+int fs_init(n3ds *s);
 void fs_free(n3ds *s);
+
+/* sysdata.c: our own stand-ins for console data (Mii database, Mii resources) */
+u8 *sysdata_mii_db(u32 *size);
+u8 *sysdata_mii_res(u32 *size);
 void gsp_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void gsp_vblank(n3ds *s);   /* end of a frame: both screens' vblank interrupts */
 void hid_service(n3ds *s, n3ds_obj *session, u32 *cmd);

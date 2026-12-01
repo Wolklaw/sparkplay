@@ -48,7 +48,8 @@ S3_API const char *s3_short_name(s3_core *c);
 
 /* The system font (a CFNT file); 0, or -1 if it isn't one. Before the first frame. */
 S3_API int s3_set_font(s3_core *c, const void *data, uint32_t size);
-/* A system data title from the user's own console dump; see n3ds_set_system_archive */
+/* A system data title from the user's own console dump, used instead of the core's own
+ * stand-in when it has one; see n3ds_set_system_archive */
 S3_API int s3_set_system_archive(s3_core *c, uint64_t title_id, const void *data, uint32_t size);
 /* The console's language (0 Japanese, 1 English, 2 French, 3 German, 4 Italian,
  * 5 Spanish, 6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese).

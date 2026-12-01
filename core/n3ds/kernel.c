@@ -589,8 +589,8 @@ void kernel_svc(void *user, arm11 *cpu, u32 imm) {
     u32 n = imm & 0xFF;
     int me = s->cur;
     if (s->trace)
-        n3ds_log(s, "svc %02x %s (%08x %08x %08x %08x) pc %08x thread %u", n, svc_name(n), r[0],
-                 r[1], r[2], r[3], cpu->pc, s->threads[me].id);
+        n3ds_log(s, "svc %02x %s (%08x %08x %08x %08x) pc %08x lr %08x thread %u", n, svc_name(n), r[0],
+                 r[1], r[2], r[3], cpu->pc, r[14], s->threads[me].id);
 
     switch (n) {
     case 0x01: {   /* ControlMemory */
@@ -864,7 +864,10 @@ void kernel_svc(void *user, arm11 *cpu, u32 imm) {
     case 0x32: {   /* SendSyncRequest */
         n3ds_obj *o = kernel_obj(s, r[0], KO_SESSION);
         if (!o) { r[0] = R_INVALID_HANDLE; break; }
+        s->ipc_busy_ns = 0;
         r[0] = ipc_request(s, o);
+        if (s->ipc_busy_ns > 0) sleep_thread(s, s->ipc_busy_ns);
+        s->ipc_busy_ns = 0;
         break;
     }
     case 0x35:     /* GetProcessId */

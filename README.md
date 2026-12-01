@@ -81,16 +81,19 @@ ones and won't start them.
 It is new and incomplete:
 
 - Tried so far: Ocarina of Time 3D and Majora's Mask 3D play their openings, Pokémon Y, Alpha
-  Sapphire and Ultra Moon reach their intros. Super Mario Maker stops at "no Personal Mii": it
-  needs the Mii data from a real console.
+  Sapphire and Ultra Moon reach their intros. Super Mario Maker reaches its course editor and
+  plays the editor tutorial.
 - It isn't full speed yet: about 45 to 55 frames a second of the 3DS's 60 on a fast PC.
 - Save states work (Shift+F1-F4 save, F1-F4 load). A state holds the whole console, so it
   is large: 7 to 25 MB, depending on the game. A state from another version of Spark Play
   may not load. Loading one also puts the game's own save back to how it was then.
 - Saves are kept per console in `.../spark-play/3ds/consoleN/Spark/saves`, one file per
   game, with five backups.
-- Games that need system data (some do) read it from `.../spark-play/3ds/system`, as
-  `<title id>.app` or `.romfs` files dumped from your own 3DS. None is included.
+- The core makes its own stand-ins for the console data games look for: a Mii database with
+  a default Personal Mii named "Player", and the Mii resources archive (empty, since the real
+  shapes are Nintendo's). Other system data titles can be read from
+  `.../spark-play/3ds/system`, as `<title id>.app` or `.romfs` files dumped from your own
+  3DS; a dump there replaces the stand-in for the same title. None is included.
 - The text font is Spark Play's own, drawn from Noto (see `THIRD-PARTY.md`), so in-game text
   looks a little different from a real 3DS.
 
