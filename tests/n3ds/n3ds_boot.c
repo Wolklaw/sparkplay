@@ -136,26 +136,28 @@ int main(int argc, char **argv) {
     long frames = 60;
     int trace = 0;
     const char *shot = NULL;
-    u32 dump_at[8], dump_len[8];
+    enum { MAX_DUMPS = 8, MAX_EVENTS = 512 };
+    u32 dump_at[MAX_DUMPS], dump_len[MAX_DUMPS];
     int ndump = 0;
-    long press_at[32];
-    u32 press_keys[32];
-    int npress = 0;
-    long touch_at[32];
-    int touch_x[32], touch_y[32];
-    int ntouch = 0;
-    long shot_at[64];
-    int nshot = 0;
+    static long press_at[MAX_EVENTS], touch_at[MAX_EVENTS], shot_at[MAX_EVENTS];
+    static u32 press_keys[MAX_EVENTS];
+    static int touch_x[MAX_EVENTS], touch_y[MAX_EVENTS];
+    int npress = 0, ntouch = 0, nshot = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) trace = 1;
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) shot = argv[++i];
-        else if (!strcmp(argv[i], "-m") && i + 1 < argc && ndump < 8) {
+        else if ((!strcmp(argv[i], "-m") && ndump == MAX_DUMPS) || (!strcmp(argv[i], "-k") && npress == MAX_EVENTS) ||
+                 (!strcmp(argv[i], "-T") && ntouch == MAX_EVENTS) || (!strcmp(argv[i], "-S") && nshot == MAX_EVENTS)) {
+            fprintf(stderr, "too many %s options\n", argv[i]);
+            return 2;
+        }
+        else if (!strcmp(argv[i], "-m") && i + 1 < argc) {
             /* -m address:length: print that memory at the end */
             char *end;
             dump_at[ndump] = (u32)strtoul(argv[++i], &end, 16);
             dump_len[ndump++] = *end == ':' ? (u32)strtoul(end + 1, NULL, 16) : 0x40;
         }
-        else if (!strcmp(argv[i], "-k") && i + 1 < argc && npress < 32) {
+        else if (!strcmp(argv[i], "-k") && i + 1 < argc) {
             char *end;
             press_at[npress] = strtol(argv[++i], &end, 0);
             press_keys[npress] = *end == ':' ? parse_keys(end + 1) : 0;
@@ -165,7 +167,7 @@ int main(int argc, char **argv) {
             }
             npress++;
         }
-        else if (!strcmp(argv[i], "-T") && i + 1 < argc && ntouch < 32) {
+        else if (!strcmp(argv[i], "-T") && i + 1 < argc) {
             if (sscanf(argv[++i], "%ld:%d,%d", &touch_at[ntouch], &touch_x[ntouch], &touch_y[ntouch]) != 3 ||
                 touch_x[ntouch] < 0 || touch_x[ntouch] >= 320 || touch_y[ntouch] < 0 || touch_y[ntouch] >= 240) {
                 fprintf(stderr, "-T wants frame:x,y inside the 320x240 bottom screen\n");
@@ -173,7 +175,11 @@ int main(int argc, char **argv) {
             }
             ntouch++;
         }
-        else if (!strcmp(argv[i], "-S") && i + 1 < argc && nshot < 64) shot_at[nshot++] = strtol(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "-S") && i + 1 < argc) shot_at[nshot++] = strtol(argv[++i], NULL, 0);
+        else if (argv[i][0] == '-') {
+            fprintf(stderr, "unknown option or missing value: %s\n", argv[i]);
+            return 2;
+        }
         else if (!path) path = argv[i];
         else frames = strtol(argv[i], NULL, 0);
     }
