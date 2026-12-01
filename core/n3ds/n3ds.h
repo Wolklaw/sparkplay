@@ -153,6 +153,7 @@ typedef struct {
                                      stride, format, select, unknown */
     u8 pend_irq[32];              /* GPU work that finishes later: which interrupt, when */
     u64 pend_due[32];
+    u32 pend_job[32];             /* the GPU jobs that must be done before it's heard */
     int npend;
 } n3ds_gsp;
 
@@ -493,6 +494,14 @@ void pica_free(n3ds *s);
 void pica_run_list(n3ds *s, u32 va, u32 size);             /* a command list in the game's memory */
 void pica_display_transfer(n3ds *s, const u32 *cmd);       /* GX command 3 */
 void pica_texture_copy(n3ds *s, const u32 *cmd);           /* GX command 4 */
+void pica_memory_fill(n3ds *s, u32 start, u32 value, u32 end, u32 control);   /* GX command 2 */
+/* Drawing, display transfers and fills run on their own threads, in order. Anything else
+ * that touches the memory they use (DMA, the screens, the "done" interrupt the game waits
+ * on) waits for them first: pica_sync for all, pica_sync_to(mark) for the jobs queued
+ * before pica_job_mark returned mark. */
+void pica_sync(n3ds *s);
+u32 pica_job_mark(n3ds *s);
+void pica_sync_to(n3ds *s, u32 mark);
 /* The picture on a screen (0 = top 400x240, 1 = bottom 320x240) as RGB rows from the top
  * left; 0 if nothing is shown there yet */
 int n3ds_screen(n3ds *s, int screen, u8 *rgb);

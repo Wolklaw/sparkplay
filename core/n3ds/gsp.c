@@ -50,10 +50,12 @@ static void interrupt(n3ds *s, int irq) {
 static void interrupt_later(n3ds *s, int irq) {
     n3ds_gsp *g = &s->gsp;
     if (g->npend >= (int)sizeof g->pend_irq) {
+        pica_sync(s);
         interrupt(s, irq);
         return;
     }
     g->pend_irq[g->npend] = (u8)irq;
+    g->pend_job[g->npend] = pica_job_mark(s);
     g->pend_due[g->npend++] = n3ds_now(s) + GPU_DONE_TICKS;
     s->cpu.stop = 1;   /* so the frame loop sees the new deadline */
 }
@@ -67,9 +69,12 @@ void gsp_run_due(n3ds *s, u64 now) {
             continue;
         }
         int irq = g->pend_irq[i];
+        u32 job = g->pend_job[i];
         g->npend--;
         memmove(g->pend_irq + i, g->pend_irq + i + 1, (size_t)(g->npend - i));
         memmove(g->pend_due + i, g->pend_due + i + 1, (size_t)(g->npend - i) * sizeof(u64));
+        memmove(g->pend_job + i, g->pend_job + i + 1, (size_t)(g->npend - i) * sizeof(u32));
+        pica_sync_to(s, job);   /* the game may look at the results once it hears */
         interrupt(s, irq);   /* in order: jobs queued together finish in the order sent */
     }
 }
@@ -105,28 +110,6 @@ void gsp_vblank(n3ds *s) {
 
 /* ───────────── queued GPU commands ───────────── */
 
-static void memory_fill(n3ds *s, u32 start, u32 value, u32 end, u32 control) {
-    if (!start || end <= start || end - start > 0x01000000u) return;
-    u32 width = control >> 8 & 3;   /* 0 = 16-bit, 1 = 24-bit, 2/3 = 32-bit */
-    u8 *p = mem_host(s, start, end - start);
-    if (!p) return;
-    u32 n = end - start;
-    if (width == 1) {
-        for (u32 i = 0; i + 3 <= n; i += 3) {
-            p[i] = (u8)value;
-            p[i + 1] = (u8)(value >> 8);
-            p[i + 2] = (u8)(value >> 16);
-        }
-    } else if (width == 0) {
-        for (u32 i = 0; i + 2 <= n; i += 2) {
-            p[i] = (u8)value;
-            p[i + 1] = (u8)(value >> 8);
-        }
-    } else {
-        for (u32 i = 0; i + 4 <= n; i += 4) memcpy(p + i, &value, 4);
-    }
-}
-
 static void run_command(n3ds *s, const u32 *c) {
     if (s->trace)
         n3ds_log(s, "gpu command %02x %08x %08x %08x %08x %08x %08x %08x", c[0] & 0xFF, c[1],
@@ -134,6 +117,7 @@ static void run_command(n3ds *s, const u32 *c) {
     switch (c[0] & 0xFF) {
     case 0x00: { /* RequestDma: source, destination, size. The source is often the
                   * ordinary heap, whose pages need not sit together on the host. */
+        pica_sync(s);
         if (c[3] && mem_move(s, c[2], c[1], c[3]) < c[3])
             n3ds_log(s, "gpu: dma %08x -> %08x (%x bytes) outside memory", c[1], c[2], c[3]);
         interrupt_later(s, IRQ_DMA);
@@ -144,8 +128,8 @@ static void run_command(n3ds *s, const u32 *c) {
         interrupt_later(s, IRQ_P3D);
         return;
     case 0x02:   /* MemoryFill: two buffers */
-        memory_fill(s, c[1], c[2], c[3], c[7] & 0xFFFF);
-        memory_fill(s, c[4], c[5], c[6], c[7] >> 16);
+        pica_memory_fill(s, c[1], c[2], c[3], c[7] & 0xFFFF);
+        pica_memory_fill(s, c[4], c[5], c[6], c[7] >> 16);
         if (c[1]) interrupt_later(s, IRQ_PSC0);
         if (c[4]) interrupt_later(s, IRQ_PSC1);
         return;
@@ -154,6 +138,7 @@ static void run_command(n3ds *s, const u32 *c) {
         interrupt_later(s, IRQ_PPF);
         return;
     case 0x04:   /* TextureCopy */
+        pica_sync(s);
         pica_texture_copy(s, c);
         interrupt_later(s, IRQ_PPF);
         return;

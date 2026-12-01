@@ -98,33 +98,83 @@ void pica_display_transfer(n3ds *s, const u32 *c) {
         return;
     }
     int flip = flags & 1, to_tiled = flags >> 1 & 1, scale = flags >> 24 & 3;
+    pica_xfer_job j = {.in = in, .out = out, .iw = iw, .ih = ih, .ow = ow, .oh = oh,
+                       .ifmt = ifmt, .ofmt = ofmt, .ib = ib, .ob = ob, .flip = flip, .tiled = to_tiled};
+    /* a transfer onto itself must run in order, on one thread */
+    int solo = in < out + ow * oh * ob && out < in + iw * ih * ib;
     if (flags & 8) {   /* raw copy: bytes as they are */
-        u32 n = iw * ih * ib < ow * oh * ob ? iw * ih * ib : ow * oh * ob;
-        memmove(out, in, n);
+        j.raw = iw * ih * ib < ow * oh * ob ? iw * ih * ib : ow * oh * ob;
+        pica_queue_xfer(s, &j, solo);
         return;
     }
     u32 sx = scale ? 2 : 1, sy = scale == 2 ? 2 : 1;
     if (to_tiled) sx = sy = 1;
     /* the output size is given before downscaling */
-    ow /= sx, oh /= sy;
-    u32 w = iw / sx < ow ? iw / sx : ow, h = ih / sy < oh ? ih / sy : oh;
-    for (u32 y = 0; y < h; y++) {
-        u32 oy = flip ? h - 1 - y : y;
-        for (u32 x = 0; x < w; x++) {
+    j.ow = ow /= sx, j.oh = oh /= sy;
+    j.sx = sx, j.sy = sy;
+    j.w = iw / sx < ow ? iw / sx : ow, j.h = ih / sy < oh ? ih / sy : oh;
+    pica_queue_xfer(s, &j, solo);
+}
+
+/* One thread's share of a display transfer: a run of rows, or of bytes for a raw copy */
+void pica_xfer_part(const pica_xfer_job *j, int part, int parts) {
+    if (j->raw) {
+        u32 a = (u32)((u64)j->raw * (u32)part / (u32)parts), b = (u32)((u64)j->raw * (u32)(part + 1) / (u32)parts);
+        if (parts == 1) memmove(j->out, j->in, j->raw);
+        else memcpy(j->out + a, j->in + a, b - a);
+        return;
+    }
+    u32 sx = j->sx, sy = j->sy, iw = j->iw, ow = j->ow, ib = j->ib, ob = j->ob;
+    u32 y0 = (u32)((u64)j->h * (u32)part / (u32)parts), y1 = (u32)((u64)j->h * (u32)(part + 1) / (u32)parts);
+    for (u32 y = y0; y < y1; y++) {
+        u32 oy = j->flip ? j->h - 1 - y : y;
+        for (u32 x = 0; x < j->w; x++) {
             u32 acc[4] = {0};
             for (u32 dy = 0; dy < sy; dy++)
                 for (u32 dx = 0; dx < sx; dx++) {
                     u32 ix = x * sx + dx, iy = y * sy + dy;
-                    u32 off = to_tiled ? (iy * iw + ix) * ib : tiled_offset(ix, iy, iw, ib);
+                    u32 off = j->tiled ? (iy * iw + ix) * ib : tiled_offset(ix, iy, iw, ib);
                     u8 px[4];
-                    pica_decode_color(ifmt, in + off, px);
+                    pica_decode_color(j->ifmt, j->in + off, px);
                     for (int k = 0; k < 4; k++) acc[k] += px[k];
                 }
             u8 px[4];
             for (int k = 0; k < 4; k++) px[k] = (u8)(acc[k] / (sx * sy));
-            u32 off = to_tiled ? tiled_offset(x, oy, ow, ob) : (oy * ow + x) * ob;
-            pica_encode_color(ofmt, out + off, px);
+            u32 off = j->tiled ? tiled_offset(x, oy, ow, ob) : (oy * ow + x) * ob;
+            pica_encode_color(j->ofmt, j->out + off, px);
         }
+    }
+}
+
+/* GX command 2, MemoryFill: fills [start, end) with a 16-, 24- or 32-bit value */
+void pica_memory_fill(n3ds *s, u32 start, u32 value, u32 end, u32 control) {
+    if (!start || end <= start || end - start > 0x01000000u) return;
+    u8 *p = mem_host(s, start, end - start);
+    if (!p) return;
+    pica_fill_job f = {.p = p, .n = end - start, .value = value, .width = control >> 8 & 3};
+    pica_queue_fill(s, &f);
+}
+
+/* One thread's share of a fill: a run of whole values (12 bytes is a multiple of each) */
+void pica_fill_part(const pica_fill_job *f, int part, int parts) {
+    u32 units = f->n / 12;
+    u32 a = (u32)((u64)units * (u32)part / (u32)parts) * 12;
+    u32 b = part == parts - 1 ? f->n : (u32)((u64)units * (u32)(part + 1) / (u32)parts) * 12;
+    u8 *p = f->p;
+    u32 value = f->value;
+    if (f->width == 1) {
+        for (u32 i = a; i + 3 <= b; i += 3) {
+            p[i] = (u8)value;
+            p[i + 1] = (u8)(value >> 8);
+            p[i + 2] = (u8)(value >> 16);
+        }
+    } else if (f->width == 0) {
+        for (u32 i = a; i + 2 <= b; i += 2) {
+            p[i] = (u8)value;
+            p[i + 1] = (u8)(value >> 8);
+        }
+    } else {
+        for (u32 i = a; i + 4 <= b; i += 4) memcpy(p + i, &value, 4);
     }
 }
 
@@ -154,6 +204,7 @@ void pica_texture_copy(n3ds *s, const u32 *c) {
 /* The picture on a screen (0 = top, 400x240; 1 = bottom, 320x240) as RGB rows from the
  * top left. Returns 0 if the game hasn't shown anything there yet. */
 int n3ds_screen(n3ds *s, int screen, u8 *rgb) {
+    pica_sync(s);
     const u32 *fb = s->gsp.fb[screen & 1];
     u32 cols = screen ? 320 : 400, fmt = fb[4] & 7, stride = fb[3];
     if (!fb[1] || fmt > CF_RGBA4) return 0;

@@ -152,3 +152,181 @@ void workers_free(n3ds_workers *w) {
     free(w->h);
     free(w);
 }
+
+/* ---- the stream ----
+ *
+ * tail counts the jobs pushed, completed the jobs every thread has finished. Each thread
+ * keeps its own next job number and walks the ring in order. done[slot] counts the threads
+ * through a job; the one that makes it whole moves completed on (never back: a later job
+ * can be counted whole first). The counters are seq_cst atomics, so a sleeper that checks
+ * after counting itself in can't miss a wake (it holds the lock between the check and the
+ * wait, and the waker takes the lock to wake). Threads spin a little before sleeping:
+ * jobs come in bursts, a frame's draws a few microseconds apart. */
+
+#define LOAD(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
+#define STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_SEQ_CST)
+#define ADD(x, v) __atomic_add_fetch(&(x), (v), __ATOMIC_SEQ_CST)
+#define SPINS 2000
+
+#if defined(__x86_64__) || defined(__i386__)
+#define relax() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define relax() __asm__ __volatile__("yield")
+#else
+#define relax() ((void)0)
+#endif
+
+struct n3ds_stream {
+    lock_t lock;
+    cond_t work, idle;
+    stream_fn fn;
+    void *ctx;
+    unsigned ring;
+    int parts, started;
+    unsigned tail, completed;
+    int sleepers, waiters, quit;
+    unsigned char *excl;
+    int *done;
+    struct sthread { n3ds_stream *st; int part; thread_t thread; } *t;
+};
+
+static int reached(unsigned have, unsigned want) { return (int)(have - want) >= 0; }
+
+/* Waits until completed reaches want. */
+static void stream_wait(n3ds_stream *st, unsigned want) {
+    for (int i = 0; i < SPINS; i++) {
+        if (reached(LOAD(st->completed), want)) return;
+        relax();
+    }
+    lock(&st->lock);
+    ADD(st->waiters, 1);
+    while (!reached(LOAD(st->completed), want)) cond_wait(&st->idle, &st->lock);
+    ADD(st->waiters, -1);
+    unlock(&st->lock);
+}
+
+static void stream_finish(n3ds_stream *st, unsigned job) {
+    if (ADD(st->done[job % st->ring], 1) != st->parts) return;
+    unsigned want = job + 1, have = LOAD(st->completed);
+    while (!reached(have, want) &&
+           !__atomic_compare_exchange_n(&st->completed, &have, want, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST)) {
+    }
+    if (LOAD(st->waiters)) {
+        lock(&st->lock);
+        cond_wake_all(&st->idle);
+        unlock(&st->lock);
+    }
+}
+
+static void stream_loop(struct sthread *me) {
+    n3ds_stream *st = me->st;
+    unsigned next = 0;
+    for (;;) {
+        int spins = 0;
+        while (LOAD(st->tail) == next) {
+            if (LOAD(st->quit)) return;
+            if (++spins < SPINS) {
+                relax();
+                continue;
+            }
+            lock(&st->lock);
+            ADD(st->sleepers, 1);
+            while (LOAD(st->tail) == next && !LOAD(st->quit)) cond_wait(&st->work, &st->lock);
+            ADD(st->sleepers, -1);
+            unlock(&st->lock);
+        }
+        unsigned slot = next % st->ring;
+        int excl = st->excl[slot];
+        if (excl) stream_wait(st, next);
+        st->fn(st->ctx, slot, me->part, st->parts);
+        stream_finish(st, next);
+        if (excl) stream_wait(st, next + 1);
+        next++;
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI stream_main(LPVOID arg) { stream_loop(arg); return 0; }
+static int stream_start(thread_t *t, struct sthread *h) {
+    *t = CreateThread(NULL, 0, stream_main, h, 0, NULL);
+    return *t != NULL;
+}
+#else
+static void *stream_main(void *arg) { stream_loop(arg); return NULL; }
+static int stream_start(thread_t *t, struct sthread *h) { return pthread_create(t, NULL, stream_main, h) == 0; }
+#endif
+
+n3ds_stream *stream_new(int threads, unsigned ring, stream_fn fn, void *ctx) {
+    if (threads < 1 || ring < 2) return NULL;
+    n3ds_stream *st = calloc(1, sizeof *st);
+    if (!st) return NULL;
+    st->t = calloc((size_t)threads, sizeof *st->t);
+    st->excl = calloc(ring, 1);
+    st->done = calloc(ring, sizeof *st->done);
+    if (!st->t || !st->excl || !st->done) {
+        free(st->t), free(st->excl), free(st->done), free(st);
+        return NULL;
+    }
+    lock_init(&st->lock);
+    cond_init(&st->work);
+    cond_init(&st->idle);
+    st->fn = fn, st->ctx = ctx, st->ring = ring;
+    st->parts = threads;   /* fixed before any thread starts: parts must not change under them */
+    for (int i = 0; i < threads; i++) {
+        st->t[i].st = st;
+        st->t[i].part = i;
+        if (!stream_start(&st->t[i].thread, &st->t[i])) break;
+        st->started++;
+    }
+    if (st->started < threads) {   /* a part would never run: stop the ones that did start */
+        stream_free(st);
+        return NULL;
+    }
+    return st;
+}
+
+int stream_parts(const n3ds_stream *st) { return st ? st->parts : 1; }
+
+unsigned stream_slot(n3ds_stream *st) {
+    unsigned tail = LOAD(st->tail);
+    stream_wait(st, tail - st->ring + 1);
+    return tail % st->ring;
+}
+
+void stream_push(n3ds_stream *st, int exclusive) {
+    unsigned tail = LOAD(st->tail), slot = tail % st->ring;
+    st->excl[slot] = (unsigned char)(exclusive != 0);
+    STORE(st->done[slot], 0);
+    STORE(st->tail, tail + 1);
+    if (LOAD(st->sleepers)) {
+        lock(&st->lock);
+        cond_wake_all(&st->work);
+        unlock(&st->lock);
+    }
+}
+
+void stream_sync(n3ds_stream *st) {
+    if (st) stream_wait(st, LOAD(st->tail));
+}
+
+unsigned stream_pushed(const n3ds_stream *st) { return st ? LOAD(st->tail) : 0; }
+
+void stream_sync_to(n3ds_stream *st, unsigned jobs) {
+    if (st && reached(LOAD(st->tail), jobs)) stream_wait(st, jobs);
+}
+
+void stream_free(n3ds_stream *st) {
+    if (!st) return;
+    if (st->started == st->parts) stream_sync(st);
+    lock(&st->lock);
+    STORE(st->quit, 1);
+    cond_wake_all(&st->work);
+    unlock(&st->lock);
+    for (int i = 0; i < st->started; i++) thread_join(st->t[i].thread);
+    cond_free(&st->work);
+    cond_free(&st->idle);
+    lock_free(&st->lock);
+    free(st->t), free(st->excl), free(st->done);
+    free(st);
+}

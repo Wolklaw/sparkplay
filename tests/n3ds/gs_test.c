@@ -40,6 +40,7 @@ void workers_free(n3ds_workers *w) { (void)w; }
 void workers_run(n3ds_workers *w, void (*fn)(void *ctx, int part, int parts), void *ctx) { (void)w, fn(ctx, 0, 1); }
 n3ds_workers *pica_workers(n3ds_pica *p) { (void)p; return NULL; }
 void pica_flush(n3ds *s) { (void)s; }
+void pica_jobs_free(n3ds_pica *p) { (void)p; }
 
 static float tri[16][3][2];   /* x and the colour's red of each corner */
 static int ntri;

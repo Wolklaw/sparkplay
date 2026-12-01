@@ -110,10 +110,13 @@ typedef struct n3ds_pica {
     /* a draw call's triangles, in window space, waiting to be rasterized together */
     void *batch;
     u32 nbatch, capbatch;
-    float batch_px;               /* their bounding boxes, in pixels */
     int batching;
-    n3ds_workers *workers;        /* rasterizer helper threads, started on first need */
+    n3ds_workers *workers;        /* vertex shading helper threads, started on first need */
     int workers_tried;
+    /* rasterizing, display transfers and memory fills run as jobs on their own threads
+     * (pica_raster.c), so the CPU and the vertex shader carry on meanwhile */
+    struct pica_jobs *jobs;
+    u32 light_gen;                /* counts light table writes, so jobs copy them only when new */
 
     /* a draw call's vertices, shaded ahead of primitive assembly in chunks of
      * PICA_VCHUNK: each index once (vstamp/vslot find repeats), on the helper threads */
@@ -216,8 +219,27 @@ void pica_run_gs(n3ds_pica *p, float in[16][4], pica_emit_fn *emit, void *user);
 
 /* pica_raster.c */
 void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c);
-void pica_flush(n3ds *s);   /* rasterizes the batch */
-n3ds_workers *pica_workers(n3ds_pica *p);   /* the helper threads, started on first use */
+void pica_flush(n3ds *s);   /* queues the batch to be rasterized */
+n3ds_workers *pica_workers(n3ds_pica *p);   /* the vertex helper threads, started on first use */
+
+/* The GPU's job queue (pica_sync and friends are in n3ds.h) */
+typedef struct {
+    const u8 *in;
+    u8 *out;
+    u32 iw, ih, ow, oh, ifmt, ofmt, ib, ob;
+    u32 sx, sy, w, h;             /* downscale steps, and the size written */
+    u32 raw;                      /* bytes, for a raw copy (0 = convert) */
+    int flip, tiled;
+} pica_xfer_job;
+typedef struct {
+    u8 *p;
+    u32 n, value, width;          /* width: 0 = 16-bit, 1 = 24-bit, else 32-bit */
+} pica_fill_job;
+void pica_xfer_part(const pica_xfer_job *j, int part, int parts);
+void pica_fill_part(const pica_fill_job *j, int part, int parts);
+void pica_queue_xfer(n3ds *s, const pica_xfer_job *j, int solo);
+void pica_queue_fill(n3ds *s, const pica_fill_job *j);
+void pica_jobs_free(n3ds_pica *p);   /* finishes the queued jobs first */
 
 /* pica_xfer.c: colour formats shared with display transfers */
 void pica_decode_color(u32 fmt, const u8 *p, u8 rgba[4]);

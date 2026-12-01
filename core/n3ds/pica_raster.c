@@ -694,9 +694,14 @@ static u8 logic(u32 op, u8 s, u8 d) {
     return (u8)~s | d;
 }
 
+/* The framebuffer registers a fragment needs: 0x100-0x107, then 0x115 */
+typedef struct {
+    u32 r[8], depth_write;
+} fb_regs;
+
 /* Writes one fragment through the tests to the target */
-static void fragment(n3ds_pica *p, const target *t, u32 x, u32 y, float depth, const u8 col[4]) {
-    const u32 *r = p->regs;
+static void fragment(const fb_regs *fb, const target *t, u32 x, u32 y, float depth, const u8 col[4]) {
+    const u32 *r = fb->r - 0x100;
     u32 at = r[0x104];
     if (at & 1 && !test(at >> 4, col[3], at >> 8 & 0xFF)) return;
 
@@ -727,7 +732,7 @@ static void fragment(n3ds_pica *p, const target *t, u32 x, u32 y, float depth, c
         dp[3] = (u8)((sten & ~swmask) | (ns & swmask));
     }
     if (!zpass) return;
-    if (dp && dm >> 12 & 1 && r[0x115] & 2) {
+    if (dp && dm >> 12 & 1 && fb->depth_write & 2) {
         dp[0] = (u8)z, dp[1] = (u8)(z >> 8);
         if (t->dfmt != 0) dp[2] = (u8)(z >> 16);
     }
@@ -779,8 +784,8 @@ static void to_window(n3ds_pica *p, const pica_vertex *v, wv *o) {
 
 /* What every triangle of one draw call shares, read from the registers once */
 typedef struct {
-    n3ds *s;
     target t;
+    fb_regs fb;
     texunit tex[3];
     int have[3], need_lod;
     u32 texcfg, cull, scm;
@@ -800,8 +805,9 @@ typedef struct {
 static int rstate_setup(n3ds *s, rstate *rs) {
     n3ds_pica *p = s->pica;
     const u32 *r = p->regs;
-    rs->s = s;
     if (!get_target(s, &rs->t)) return 0;
+    memcpy(rs->fb.r, &r[0x100], sizeof rs->fb.r);
+    rs->fb.depth_write = r[0x115];
     rs->texcfg = r[0x080];
     for (int u = 0; u < 3; u++) rs->have[u] = rs->texcfg >> u & 1 ? get_texture(s, u, &rs->tex[u]) : 0;
     rs->need_lod = 0;
@@ -847,28 +853,10 @@ static float fog_factor(const rstate *rs, float depth) {
     return clampf(rs->fog_val[i] + rs->fog_diff[i] * (x - (float)i), 0.0f, 1.0f);
 }
 
-/* A texture that is also the target can't be split across threads: rows read by one
- * thread may be written by another */
-static int reads_target(const rstate *rs) {
-    const target *t = &rs->t;
-    for (int u = 0; u < 3; u++) {
-        if (!rs->have[u]) continue;
-        const texunit *x = &rs->tex[u];
-        for (int f = 0; f < (x->cube ? 6 : 1); f++) {
-            const texlevel *top = &x->lv[f][x->max_level];
-            const u8 *a = x->lv[f][0].data, *b = top->data + level_bytes(top->w, top->h, x->fmt);
-            if (t->color && a < t->color + t->w * t->h * t->cbpp && t->color < b) return 1;
-            if (t->depth && a < t->depth + t->w * t->h * t->dbpp && t->depth < b) return 1;
-        }
-    }
-    return 0;
-}
-
 /* Draws the rows of one triangle that belong to this band: tile rows (8 pixels) are dealt
  * out to the bands in turn, so each pixel is only ever touched by one thread, in the
  * order the triangles came. */
 static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, int band, int nbands) {
-    n3ds_pica *p = rs->s->pica;
     const target *t = &rs->t;
     /* 4 bits of sub-pixel precision */
     s64 x0 = (s64)lrintf(v0->x * 16), y0 = (s64)lrintf(v0->y * 16);
@@ -900,6 +888,12 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
         if (by0 < sy0) by0 = sy0;
         if (bx1 > sx1) bx1 = sx1;
         if (by1 > sy1) by1 = sy1;
+    }
+    if (bx0 > bx1 || by0 > by1) return;
+    if (nbands > 1 && (by1 >> 3) - (by0 >> 3) < nbands - 1) {   /* does it reach this band? */
+        int row = by0 >> 3;
+        while (row <= by1 >> 3 && row % nbands != band) row++;
+        if (row > by1 >> 3) return;
     }
 
     /* top-left rule: pixels exactly on a right or bottom edge belong to the neighbour */
@@ -1013,7 +1007,7 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
                 for (int k = 0; k < 3; k++)
                     col[k] = (u8)lrintf((float)col[k] * f + (float)rs->fog_col[k] * (1.0f - f));
             }
-            fragment(p, t, (u32)px, (u32)py, depth, col);
+            fragment(&rs->fb, t, (u32)px, (u32)py, depth, col);
         }
     }
 }
@@ -1033,17 +1027,13 @@ static int prepare(n3ds_pica *p, const pica_vertex *a, const pica_vertex *b, con
     return n - 2;
 }
 
+/* Immediate-mode triangles collect in the batch too: pica.c queues them before the next
+ * register write that isn't more vertex data */
 void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c) {
     n3ds_pica *p = s->pica;
     wv w[MAX_POLY];
     int n = prepare(p, a, b, c, w);
     if (!n) return;
-    if (!p->batching) {   /* immediate mode: draw now */
-        rstate rs;
-        if (!rstate_setup(s, &rs)) return;
-        for (int i = 1; i <= n; i++) raster(&rs, &w[0], &w[i], &w[i + 1], 0, 1);
-        return;
-    }
     if (p->nbatch + (u32)n > p->capbatch) {
         u32 cap = p->capbatch ? p->capbatch * 2 : 1024;
         while (cap < p->nbatch + (u32)n) cap *= 2;
@@ -1052,26 +1042,11 @@ void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pi
         p->batch = nb, p->capbatch = cap;
     }
     wv *q = (wv *)p->batch + (size_t)p->nbatch * 3;
-    for (int i = 1; i <= n; i++, q += 3) {
-        q[0] = w[0], q[1] = w[i], q[2] = w[i + 1];
-        float wx = fmaxf(fmaxf(q[0].x, q[1].x), q[2].x) - fminf(fminf(q[0].x, q[1].x), q[2].x);
-        float wy = fmaxf(fmaxf(q[0].y, q[1].y), q[2].y) - fminf(fminf(q[0].y, q[1].y), q[2].y);
-        p->batch_px += wx * wy;
-    }
+    for (int i = 1; i <= n; i++, q += 3) q[0] = w[0], q[1] = w[i], q[2] = w[i + 1];
     p->nbatch += (u32)n;
 }
 
-typedef struct {
-    const rstate *rs;
-    const wv *tris;
-    u32 n;
-} flush_job;
-
-static void flush_part(void *ctx, int part, int parts) {
-    const flush_job *j = ctx;
-    for (u32 i = 0; i < j->n; i++) raster(j->rs, &j->tris[i * 3], &j->tris[i * 3 + 1], &j->tris[i * 3 + 2], part, parts);
-}
-
+/* Vertex shading's helper threads */
 n3ds_workers *pica_workers(n3ds_pica *p) {
     if (!p->workers && !p->workers_tried) {
         p->workers_tried = 1;
@@ -1082,24 +1057,239 @@ n3ds_workers *pica_workers(n3ds_pica *p) {
     return p->workers;
 }
 
-/* Below this many bounding-box pixels per draw call, waking the helpers costs more than it saves */
-#define THREAD_MIN_PX 4096.0f
+/* ───────────── the job queue ─────────────
+ *
+ * Draw calls, display transfers and memory fills go into a ring of jobs that the stream's
+ * threads work through in order (workers.c), each thread taking its own band of every
+ * draw: the tile rows whose number modulo the thread count is its part. Within one target
+ * that keeps every pixel on one thread, in the order the triangles came, so draw calls can
+ * overlap freely as long as they only draw. They can't when a job reads what an earlier
+ * one may still be writing (a texture rendered just before), writes what an earlier one
+ * may still be reading, or writes the same memory laid out differently (another band
+ * would own each pixel). The main thread keeps the memory the jobs in flight read and
+ * write, and makes such a job exclusive: it starts after every earlier job is done, and
+ * later ones wait for it. Transfers and fills, split by rows or bytes, are always
+ * exclusive. */
+
+enum { JOB_DRAW, JOB_XFER, JOB_FILL };
+#define JOB_RING 64
+#define SPANS 32
+
+typedef struct {
+    int kind, solo;               /* solo: one thread does it all */
+    union {
+        pica_xfer_job xfer;
+        pica_fill_job fill;
+    } u;
+    wv *tris;                     /* the draw call's triangles, three corners each */
+    u32 ntris, cap;
+    u32 lut_gen;                  /* the light_gen lut was copied at (0 = never) */
+    rstate rs;
+    u32 lut[24][256];             /* the light tables as the draw saw them */
+} gjob;
+
+/* Memory a job reads or writes. Writes keep their layout: two draws share memory safely
+ * only with the same start, size and pixel size. */
+typedef struct {
+    uintptr_t lo, hi;
+    u32 w, h, bpp;
+} span;
+
+struct pica_jobs {
+    n3ds_stream *stream;          /* NULL with one CPU: jobs run when queued */
+    gjob *slot;                   /* JOB_RING of them */
+    span wr[SPANS], rd[SPANS];    /* what the jobs since the last exclusive one touch */
+    int nwr, nrd;
+};
+
+static void job_run(void *ctx, unsigned slot, int part, int parts) {
+    n3ds_pica *p = ctx;
+    const gjob *j = &p->jobs->slot[slot];
+    if (j->solo) {
+        if (part) return;
+        parts = 1;
+    }
+    switch (j->kind) {
+    case JOB_DRAW:
+        for (u32 i = 0; i < j->ntris; i++)
+            raster(&j->rs, &j->tris[i * 3], &j->tris[i * 3 + 1], &j->tris[i * 3 + 2], part, parts);
+        return;
+    case JOB_XFER:
+        pica_xfer_part(&j->u.xfer, part, parts);
+        return;
+    default:
+        pica_fill_part(&j->u.fill, part, parts);
+        return;
+    }
+}
+
+static struct pica_jobs *get_jobs(n3ds_pica *p) {
+    if (p->jobs) return p->jobs;
+    struct pica_jobs *q = calloc(1, sizeof *q);
+    if (!q) return NULL;
+    q->slot = calloc(JOB_RING, sizeof *q->slot);
+    if (!q->slot) {
+        free(q);
+        return NULL;
+    }
+    p->jobs = q;
+    int cpus = workers_cpus();   /* one is the emulator's own thread */
+    if (cpus > PICA_MAX_THREADS + 1) cpus = PICA_MAX_THREADS + 1;
+    if (cpus > 1) q->stream = stream_new(cpus - 1, JOB_RING, job_run, p);
+    return q;
+}
+
+static unsigned take_slot(struct pica_jobs *q) { return q->stream ? stream_slot(q->stream) : 0; }
+
+static void submit(n3ds_pica *p, unsigned slot, int excl) {
+    struct pica_jobs *q = p->jobs;
+    if (excl) q->nwr = q->nrd = 0;   /* nothing before it is in flight once it starts */
+    if (q->stream) stream_push(q->stream, excl);
+    else job_run(p, slot, 0, 1);
+}
+
+/* What a draw reads (its textures, every face and level) and writes (its target) */
+typedef struct {
+    span wr[2], rd[18];
+    int nwr, nrd;
+} draw_spans;
+
+static void spans_of(const rstate *rs, draw_spans *d) {
+    const target *t = &rs->t;
+    d->nwr = d->nrd = 0;
+    if (t->color)
+        d->wr[d->nwr++] = (span){(uintptr_t)t->color, (uintptr_t)(t->color + t->w * t->h * t->cbpp), t->w, t->h, t->cbpp};
+    if (t->depth)
+        d->wr[d->nwr++] = (span){(uintptr_t)t->depth, (uintptr_t)(t->depth + t->w * t->h * t->dbpp), t->w, t->h, t->dbpp};
+    for (int u = 0; u < 3; u++) {
+        if (!rs->have[u]) continue;
+        const texunit *x = &rs->tex[u];
+        for (int f = 0; f < (x->cube ? 6 : 1); f++) {
+            const texlevel *top = &x->lv[f][x->max_level];
+            d->rd[d->nrd++] = (span){(uintptr_t)x->lv[f][0].data,
+                                     (uintptr_t)(top->data + level_bytes(top->w, top->h, x->fmt)), 0, 0, 0};
+        }
+    }
+}
+
+static int overlaps(const span *a, const span *b) { return a->lo < b->hi && b->lo < a->hi; }
+static int same_layout(const span *a, const span *b) {
+    return a->lo == b->lo && a->hi == b->hi && a->w == b->w && a->h == b->h && a->bpp == b->bpp;
+}
+
+/* A texture that is also the target can't be split across threads: rows read by one
+ * thread may be written by another */
+static int reads_own_target(const draw_spans *d) {
+    for (int i = 0; i < d->nrd; i++)
+        for (int k = 0; k < d->nwr; k++)
+            if (overlaps(&d->rd[i], &d->wr[k])) return 1;
+    return 0;
+}
+
+static int hazard(const struct pica_jobs *q, const draw_spans *d) {
+    for (int i = 0; i < d->nrd; i++)
+        for (int k = 0; k < q->nwr; k++)
+            if (overlaps(&d->rd[i], &q->wr[k])) return 1;
+    for (int i = 0; i < d->nwr; i++) {
+        for (int k = 0; k < q->nrd; k++)
+            if (overlaps(&d->wr[i], &q->rd[k])) return 1;
+        for (int k = 0; k < q->nwr; k++)
+            if (overlaps(&d->wr[i], &q->wr[k]) && !same_layout(&d->wr[i], &q->wr[k])) return 1;
+    }
+    return 0;
+}
+
+static int add_span(span *list, int *n, const span *x) {
+    for (int i = 0; i < *n; i++)
+        if (same_layout(&list[i], x)) return 1;
+    if (*n == SPANS) return 0;
+    list[(*n)++] = *x;
+    return 1;
+}
+
+/* Notes the draw's memory; 0 if the lists are full (it must go exclusive then) */
+static int record(struct pica_jobs *q, const draw_spans *d) {
+    for (int i = 0; i < d->nwr; i++)
+        if (!add_span(q->wr, &q->nwr, &d->wr[i])) return 0;
+    for (int i = 0; i < d->nrd; i++)
+        if (!add_span(q->rd, &q->nrd, &d->rd[i])) return 0;
+    return 1;
+}
 
 void pica_flush(n3ds *s) {
     n3ds_pica *p = s->pica;
     u32 n = p->nbatch;
-    float px = p->batch_px;
-    p->nbatch = 0, p->batch_px = 0;
+    p->nbatch = 0;
     if (!n) return;
-    rstate rs;
-    if (!rstate_setup(s, &rs)) return;
-    flush_job j = {&rs, p->batch, n};
-    if (px >= THREAD_MIN_PX && !reads_target(&rs)) {
-        n3ds_workers *w = pica_workers(p);
-        if (w) {
-            workers_run(w, flush_part, &j);
-            return;
+    struct pica_jobs *q = get_jobs(p);
+    if (!q) return;
+    unsigned slot = take_slot(q);
+    gjob *j = &q->slot[slot];
+    if (!rstate_setup(s, &j->rs)) return;
+    j->kind = JOB_DRAW;
+    if (j->rs.light.on) {   /* the tables may change before the job runs */
+        if (j->lut_gen != p->light_gen) {
+            memcpy(j->lut, p->light_lut, sizeof j->lut);
+            j->lut_gen = p->light_gen;
         }
+        j->rs.light.lut = (const u32 (*)[256])j->lut;
     }
-    flush_part(&j, 0, 1);
+    /* hand the batch over and keep the slot's old buffer for the next one */
+    wv *old = j->tris;
+    u32 old_cap = j->cap;
+    j->tris = p->batch, j->cap = p->capbatch, j->ntris = n;
+    p->batch = old, p->capbatch = old_cap;
+    draw_spans d;
+    spans_of(&j->rs, &d);
+    j->solo = reads_own_target(&d);
+    int excl = j->solo || hazard(q, &d) || !record(q, &d);
+    submit(p, slot, excl);
+}
+
+void pica_queue_xfer(n3ds *s, const pica_xfer_job *x, int solo) {
+    n3ds_pica *p = s->pica;
+    struct pica_jobs *q = get_jobs(p);
+    if (!q) {
+        pica_xfer_part(x, 0, 1);
+        return;
+    }
+    unsigned slot = take_slot(q);
+    gjob *j = &q->slot[slot];
+    j->kind = JOB_XFER, j->solo = solo, j->u.xfer = *x;
+    submit(p, slot, 1);
+}
+
+void pica_queue_fill(n3ds *s, const pica_fill_job *f) {
+    n3ds_pica *p = s->pica;
+    struct pica_jobs *q = get_jobs(p);
+    if (!q) {
+        pica_fill_part(f, 0, 1);
+        return;
+    }
+    unsigned slot = take_slot(q);
+    gjob *j = &q->slot[slot];
+    j->kind = JOB_FILL, j->solo = 0, j->u.fill = *f;
+    submit(p, slot, 1);
+}
+
+void pica_sync(n3ds *s) {
+    if (s->pica && s->pica->jobs) stream_sync(s->pica->jobs->stream);
+}
+
+u32 pica_job_mark(n3ds *s) {
+    return s->pica && s->pica->jobs ? stream_pushed(s->pica->jobs->stream) : 0;
+}
+
+void pica_sync_to(n3ds *s, u32 mark) {
+    if (s->pica && s->pica->jobs) stream_sync_to(s->pica->jobs->stream, mark);
+}
+
+void pica_jobs_free(n3ds_pica *p) {
+    struct pica_jobs *q = p->jobs;
+    if (!q) return;
+    stream_free(q->stream);
+    for (int i = 0; i < JOB_RING; i++) free(q->slot[i].tris);
+    free(q->slot);
+    free(q);
+    p->jobs = NULL;
 }

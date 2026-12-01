@@ -65,6 +65,7 @@ static void unpack_f24x4(const u32 w[3], float out[4]) {
 void pica_free(n3ds *s) {
     n3ds_pica *p = s->pica;
     if (p) {
+        pica_jobs_free(p);
         workers_free(p->workers);
         free(p->batch);
         free(p->vstamp), free(p->vslot), free(p->vorder), free(p->vuniq), free(p->vshaded), free(p->vbad);
@@ -501,6 +502,9 @@ static int write_reg(n3ds *s, u32 id, u32 v, u32 bytes, u32 *jump) {
     u32 m = (bytes & 1 ? 0xFFu : 0) | (bytes & 2 ? 0xFF00u : 0) | (bytes & 4 ? 0xFF0000u : 0) |
             (bytes & 8 ? 0xFF000000u : 0);
     v = (p->regs[id] & ~m) | (v & m);
+    /* immediate-mode triangles wait in the batch until something other than more vertex
+     * data comes, which may change how they draw */
+    if (p->nbatch && !p->batching && (id < R_FIXEDATTR_DATA || id > R_FIXEDATTR_DATA + 2)) pica_flush(s);
     switch (id) {
     case R_DRAW_ARRAYS:
     case R_DRAW_ELEMENTS:
@@ -528,6 +532,7 @@ static int write_reg(n3ds *s, u32 id, u32 v, u32 bytes, u32 *jump) {
     case R_LIGHT_LUT_DATA + 6: case R_LIGHT_LUT_DATA + 7: {
         u32 lut = p->regs[R_LIGHT_LUT_INDEX] >> 8 & 0x1F;
         if (lut < 24) lut_write(p->light_lut[lut], 256, &p->regs[R_LIGHT_LUT_INDEX], v);
+        if (!++p->light_gen) p->light_gen = 1;
         return 0;
     }
     case R_FOG_LUT_DATA: case R_FOG_LUT_DATA + 1: case R_FOG_LUT_DATA + 2:
@@ -598,4 +603,5 @@ static void run_list(n3ds *s, u32 addr, u32 size, int va) {
 void pica_run_list(n3ds *s, u32 va, u32 size) {
     if (!s->pica) return;
     run_list(s, va, size, 1);
+    pica_flush(s);   /* immediate-mode triangles still waiting */
 }
