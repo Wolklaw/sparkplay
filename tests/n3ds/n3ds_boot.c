@@ -2,10 +2,13 @@
  * printing the kernel's log: which system calls and services the game reached and
  * where it stopped.
  *
- *   build/n3ds_boot game.3ds [frames] [-t] [-s prefix]
+ *   build/n3ds_boot game.3ds [frames] [-t] [-s prefix] [-k frame:buttons]... [-T frame:x,y]... [-S frame]...
  *
  * -t logs every system call and request; -s writes both screens at the end to
- * prefix-top.png and prefix-bottom.png.
+ * prefix-top.png and prefix-bottom.png; -k holds buttons for 10 frames from the
+ * given frame, for example -k 600:start or -k 900:a+up; -T touches the bottom
+ * screen for 10 frames, for example -T 900:160,120; -S frame also writes the
+ * screens at that frame, to prefix-frame-top.png and prefix-frame-bottom.png.
  *
  * Exits 0 if it ran every frame, 1 if the game halted. */
 #define _FILE_OFFSET_BITS 64
@@ -105,6 +108,25 @@ static void save_screens(n3ds *s, const char *prefix) {
     }
 }
 
+static const char *key_names[] = {"a", "b", "select", "start", "right", "left",
+                                   "up", "down", "r", "l", "x", "y"};
+
+/* "a+up" -> N3DS_KEY_A | N3DS_KEY_UP, or 0 if a name is unknown */
+static u32 parse_keys(const char *p) {
+    u32 keys = 0;
+    while (*p) {
+        size_t n = strcspn(p, "+");
+        u32 bit = 0;
+        for (u32 k = 0; k < sizeof key_names / sizeof *key_names; k++)
+            if (strlen(key_names[k]) == n && !strncmp(p, key_names[k], n)) bit = 1u << k;
+        if (!bit) return 0;
+        keys |= bit;
+        p += n;
+        if (*p) p++;
+    }
+    return keys;
+}
+
 static void print_line(void *user, const char *line) {
     printf("[%6llu] %s\n", (unsigned long long)g_s->frames, line);
 }
@@ -116,6 +138,14 @@ int main(int argc, char **argv) {
     const char *shot = NULL;
     u32 dump_at[8], dump_len[8];
     int ndump = 0;
+    long press_at[32];
+    u32 press_keys[32];
+    int npress = 0;
+    long touch_at[32];
+    int touch_x[32], touch_y[32];
+    int ntouch = 0;
+    long shot_at[64];
+    int nshot = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) trace = 1;
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) shot = argv[++i];
@@ -125,11 +155,30 @@ int main(int argc, char **argv) {
             dump_at[ndump] = (u32)strtoul(argv[++i], &end, 16);
             dump_len[ndump++] = *end == ':' ? (u32)strtoul(end + 1, NULL, 16) : 0x40;
         }
+        else if (!strcmp(argv[i], "-k") && i + 1 < argc && npress < 32) {
+            char *end;
+            press_at[npress] = strtol(argv[++i], &end, 0);
+            press_keys[npress] = *end == ':' ? parse_keys(end + 1) : 0;
+            if (!press_keys[npress]) {
+                fprintf(stderr, "-k wants frame:buttons, buttons from a b select start right left up down r l x y\n");
+                return 2;
+            }
+            npress++;
+        }
+        else if (!strcmp(argv[i], "-T") && i + 1 < argc && ntouch < 32) {
+            if (sscanf(argv[++i], "%ld:%d,%d", &touch_at[ntouch], &touch_x[ntouch], &touch_y[ntouch]) != 3 ||
+                touch_x[ntouch] < 0 || touch_x[ntouch] >= 320 || touch_y[ntouch] < 0 || touch_y[ntouch] >= 240) {
+                fprintf(stderr, "-T wants frame:x,y inside the 320x240 bottom screen\n");
+                return 2;
+            }
+            ntouch++;
+        }
+        else if (!strcmp(argv[i], "-S") && i + 1 < argc && nshot < 64) shot_at[nshot++] = strtol(argv[++i], NULL, 0);
         else if (!path) path = argv[i];
         else frames = strtol(argv[i], NULL, 0);
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-m hexaddr:hexlen]...\n");
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -152,7 +201,23 @@ int main(int argc, char **argv) {
 
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    for (long i = 0; i < frames && !s->halted; i++) n3ds_run_frame(s);
+    for (long i = 0; i < frames && !s->halted; i++) {
+        u32 keys = 0;
+        for (int k = 0; k < npress; k++)
+            if (i >= press_at[k] && i < press_at[k] + 10) keys |= press_keys[k];
+        s->hid.buttons = keys;
+        s->hid.touching = 0;
+        for (int k = 0; k < ntouch; k++)
+            if (i >= touch_at[k] && i < touch_at[k] + 10)
+                s->hid.touching = 1, s->hid.touch_x = (u16)touch_x[k], s->hid.touch_y = (u16)touch_y[k];
+        n3ds_run_frame(s);
+        for (int k = 0; k < nshot && shot; k++)
+            if (shot_at[k] == i + 1) {
+                char pre[1024];
+                snprintf(pre, sizeof pre, "%s-%ld", shot, i + 1);
+                save_screens(s, pre);
+            }
+    }
     clock_gettime(CLOCK_MONOTONIC, &b);
     double secs = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
 

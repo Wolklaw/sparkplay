@@ -579,6 +579,10 @@ typedef struct {
     comb_cfg comb;
     int wbuf;
     float dscale, doff;
+    pica_lighting light;
+    int fog, fog_flip;
+    u8 fog_col[3];
+    float fog_val[128], fog_diff[128];
 } rstate;
 
 static int rstate_setup(n3ds *s, rstate *rs) {
@@ -595,7 +599,32 @@ static int rstate_setup(n3ds *s, rstate *rs) {
     combiner_setup(p, &rs->comb);
     rs->wbuf = !(r[0x06D] & 1);
     rs->dscale = pica_f24(r[0x04D]), rs->doff = pica_f24(r[0x04E]);
+    pica_light_setup(p, &rs->light);
+    /* fog: register 0x0E0 bits 0-2 = 5, colour in 0x0E1, and a 128-entry table indexed by
+     * depth whose entries hold an 11-bit value (bits 13-23) and a signed 13-bit slope to
+     * the next entry (bits 0-12), both with 11 fraction bits */
+    rs->fog = (r[0x0E0] & 7) == 5;
+    if (rs->fog) {
+        rs->fog_flip = r[0x0E0] >> 16 & 1;
+        u32 fc = r[0x0E1];
+        rs->fog_col[0] = (u8)fc, rs->fog_col[1] = (u8)(fc >> 8), rs->fog_col[2] = (u8)(fc >> 16);
+        for (int i = 0; i < 128; i++) {
+            u32 e = p->fog_lut[i];
+            rs->fog_val[i] = (float)(e >> 13 & 0x7FF) / 2048.0f;
+            rs->fog_diff[i] = (float)((s32)(e << 19) >> 19) / 2048.0f;
+        }
+    }
     return 1;
+}
+
+/* How much of the fragment's own colour survives the fog (0..1) */
+static float fog_factor(const rstate *rs, float depth) {
+    float d = clampf(depth, 0.0f, 1.0f);
+    if (rs->fog_flip) d = 1.0f - d;
+    float x = d * 128.0f;
+    int i = (int)x;
+    if (i > 127) i = 127;
+    return clampf(rs->fog_val[i] + rs->fog_diff[i] * (x - (float)i), 0.0f, 1.0f);
 }
 
 /* A texture that is also the target can't be split across threads: rows read by one
@@ -661,6 +690,8 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
     int wbuf = rs->wbuf;
     float dscale = rs->dscale, doff = rs->doff;
     float inv_area = 1.0f / (float)area;
+    const pica_lighting *light = &rs->light;
+    int first_attr = light->on ? PV_QUAT : PV_COLOR;
 
     for (int py = by0; py <= by1; py++) {
         if (nbands > 1 && (py >> 3) % nbands != band) {
@@ -681,7 +712,7 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
             if (rw == 0) continue;
             float w = 1.0f / rw;
             float at[PV_COUNT];
-            for (int k = PV_COLOR; k < PV_COUNT; k++)
+            for (int k = first_attr; k < PV_COUNT; k++)
                 at[k] = (l0 * v0->a[k] + l1 * v1->a[k] + l2 * v2->a[k]) * w;
             float depth;
             if (wbuf) depth = (l0 * v0->a[PV_POS + 2] + l1 * v1->a[PV_POS + 2] + l2 * v2->a[PV_POS + 2]) * w * dscale + doff;
@@ -689,9 +720,6 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
 
             sources src;
             for (int k = 0; k < 4; k++) src.primary[k] = to_u8(at[PV_COLOR + k]);
-            /* fragment lighting comes later: lit surfaces show their vertex colour */
-            memset(src.frag_pri, 255, 4);
-            memset(src.frag_sec, 0, 4);
             memset(src.tex, 0, sizeof src.tex);
             for (int u = 0; u < 3; u++) {
                 if (!have[u]) continue;
@@ -706,8 +734,19 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
                 }
                 sample(&tex[u], tu, tv, src.tex[u]);
             }
+            if (light->on) {
+                pica_light_fragment(light, &at[PV_QUAT], &at[PV_VIEW], (const u8 (*)[4])src.tex, src.frag_pri, src.frag_sec);
+            } else {
+                memset(src.frag_pri, 0, 4);
+                memset(src.frag_sec, 0, 4);
+            }
             u8 col[4];
             combiners(&rs->comb, &src, col);
+            if (rs->fog) {
+                float f = fog_factor(rs, depth);
+                for (int k = 0; k < 3; k++)
+                    col[k] = (u8)lrintf((float)col[k] * f + (float)rs->fog_col[k] * (1.0f - f));
+            }
             fragment(p, t, (u32)px, (u32)py, depth, col);
         }
     }

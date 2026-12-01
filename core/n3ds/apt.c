@@ -6,12 +6,20 @@
  * hand out the lock and the two events, then, once the game says it's ready (Enable),
  * leave it a "wake up" parameter from the HOME Menu, which is how a real launch starts.
  *
+ * Library applets (the software keyboard, ...) have no screens of their own here: when
+ * the game starts one, it finishes at once and hands back its answer, as if the player
+ * had pressed the confirm button.
+ *
  * The commands are the same on APT:U, APT:A and APT:S (3dbrew, "NS and APT Services"). */
 #include "n3ds.h"
 #include <string.h>
 
 #define APPID_HOMEMENU 0x101
+#define APPID_SWKBD 0x401
 #define APTCMD_WAKEUP 1
+#define APTCMD_REQUEST 2
+#define APTCMD_RESPONSE 3
+#define APTCMD_WAKEUP_EXIT 10
 
 /* Copy-handle descriptor for n handles */
 #define COPY_HANDLES(n) ((u32)((n) - 1) << 26)
@@ -35,15 +43,68 @@ static u32 share(n3ds *s, u16 *obj, int type) {
     return kernel_handle_to(s, *obj);
 }
 
-/* Leaves a parameter for the game and signals it */
-static void post_param(n3ds *s, u32 sender, u32 command) {
+/* Leaves a parameter for the game (data, and a handle to obj if not 0) and signals it */
+static void post_param_data(n3ds *s, u32 sender, u32 command, const void *data, u32 size, u16 obj) {
     n3ds_apt *a = &s->apt;
+    if (size > sizeof a->param) size = sizeof a->param;
     a->has_param = 1;
     a->param_sender = sender;
     a->param_cmd = command;
-    a->param_size = 0;
-    a->param_handle_obj = 0;
+    a->param_size = size;
+    if (size) memcpy(a->param, data, size);
+    a->param_handle_obj = obj;
     if (a->param_obj) kernel_signal_event(s, a->param_obj);
+}
+
+static void post_param(n3ds *s, u32 sender, u32 command) { post_param_data(s, sender, command, NULL, 0, 0); }
+
+/* ───────────── the software keyboard ─────────────
+ *
+ * Its parameter is a 0x400-byte state (3dbrew, "Software Keyboard"); the fields we use:
+ *   0x004 buttons - 1, 0x020 longest text, 0x120 offset of the starting text in the
+ *   shared block (~0 = none), 0x130 shared block size, 0x138 result (which button),
+ *   0x144 offset of the typed text in the shared block, 0x148 its length (UTF-16). */
+#define KB_SIZE 0x400
+
+static u32 rd32(const u8 *p) { u32 v; memcpy(&v, p, 4); return v; }
+static u16 rd16(const u8 *p) { u16 v; memcpy(&v, p, 2); return v; }
+static void wr32(u8 *p, u32 v) { memcpy(p, &v, 4); }
+static void wr16(u8 *p, u16 v) { memcpy(p, &v, 2); }
+
+/* Reads or writes len bytes at off in a shared memory block; 0 if out of range */
+static int shm_io(n3ds *s, n3ds_obj *o, u32 off, void *buf, u32 len, int write) {
+    if (!o || off > o->u.shm.size || len > o->u.shm.size - off) return 0;
+    if (o->u.shm.app_va) {
+        u32 va = o->u.shm.app_va + off;
+        return (write ? mem_copy_out(s, va, buf, len) : mem_copy_in(s, buf, va, len)) == len;
+    }
+    u8 *h = mem_phys(s, o->u.shm.paddr + off, len);
+    if (!h) return 0;
+    if (write) memcpy(h, buf, len);
+    else memcpy(buf, h, len);
+    return 1;
+}
+
+/* Types the text and presses the confirm button (the rightmost one) */
+static void keyboard_run(n3ds *s, u8 *st, n3ds_obj *mem) {
+    static const u32 confirm[3] = {0, 2, 5};   /* result for 1, 2 or 3 buttons */
+    u32 buttons = rd32(st + 0x004);
+    u32 most = rd16(st + 0x020);
+    u16 text[64];
+    u32 n = 0;
+    u32 from = rd32(st + 0x120);
+    if (from != 0xFFFFFFFFu)   /* keep the starting text if the game gave one */
+        for (; n < 63 && shm_io(s, mem, from + n * 2, &text[n], 2, 0) && text[n]; n++) {}
+    if (!n) {
+        const char *def = s->keyboard_text[0] ? s->keyboard_text : "Player";
+        for (; def[n] && n < 63; n++) text[n] = (u8)def[n];
+    }
+    if (most && n > most) n = most;
+    text[n] = 0;
+    wr32(st + 0x138, confirm[buttons < 3 ? buttons : 0]);
+    wr32(st + 0x144, 0);
+    wr16(st + 0x148, (u16)n);
+    if (!shm_io(s, mem, 0, text, (n + 1) * 2, 1)) wr16(st + 0x148, 0);
 }
 
 /* ReceiveParameter (take = 1) and GlanceParameter (take = 0) */
@@ -61,7 +122,9 @@ static void get_param(n3ds *s, u32 *cmd, int take) {
     cmd[3] = a->param_cmd;
     cmd[4] = size;
     cmd[5] = 0x10;   /* move handle */
-    cmd[6] = 0;
+    /* only ReceiveParameter hands out the handle, so glancing again and again can't
+     * use up the game's handle table */
+    cmd[6] = take && a->param_handle_obj ? kernel_handle_to(s, a->param_handle_obj) : 0;
     cmd[7] = size << 14 | 2;
     cmd[8] = addr;
     if (take) a->has_param = 0;
@@ -93,10 +156,45 @@ void apt_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         post_param(s, APPID_HOMEMENU, APTCMD_WAKEUP);
         reply(cmd, id, 1, 0, R_OK);
         return;
-    case 0x0009:   /* IsRegistered(appid): only the game and the HOME Menu exist */
+    case 0x0009: { /* IsRegistered(appid): the game, the HOME Menu, a prepared applet */
+        u32 app = cmd[1];
         reply(cmd, id, 2, 0, R_OK);
-        cmd[2] = cmd[1] == APPID_HOMEMENU || (cmd[1] & 0xFFF) == 0x300;
+        cmd[2] = app == APPID_HOMEMENU || (app & 0xFFF) == 0x300 || (a->lib_appid && app == a->lib_appid);
         return;
+    }
+    case 0x000C: { /* SendParameter(from, to, command, size, handle, buffer) */
+        u32 to = cmd[2], command = cmd[3];
+        reply(cmd, id, 1, 0, R_OK);
+        if (!a->lib_appid || to != a->lib_appid || command != APTCMD_REQUEST) return;
+        /* the game asks where to leave its screen capture: both top screens and the
+         * bottom one at 32 bits a pixel need about 1 MB, so give it room to spare */
+        if (!a->capture_obj) {
+            int o = kernel_new_shmem(s, 0x200000, MP_RW);
+            if (o > 0) a->capture_obj = (u16)o;
+        }
+        post_param_data(s, to, APTCMD_RESPONSE, NULL, 0, a->capture_obj);
+        return;
+    }
+    case 0x0018:   /* PrepareToStartLibraryApplet(appid) */
+        a->lib_appid = cmd[1];
+        reply(cmd, id, 1, 0, R_OK);
+        return;
+    case 0x001E: { /* StartLibraryApplet(appid, size, handle, buffer) */
+        u32 app = cmd[1], size = cmd[2], handle = cmd[4], addr = cmd[6];
+        static u8 st[0x1000];
+        if (size > sizeof st) size = sizeof st;
+        memset(st, 0, sizeof st);
+        mem_copy_in(s, st, addr, size);
+        int mo = kernel_obj_index(s, handle, KO_SHMEM);
+        if ((app & 0xFFF) == (APPID_SWKBD & 0xFFF) && size >= KB_SIZE)
+            keyboard_run(s, st, mo >= 0 ? &s->objs[mo] : NULL);
+        else
+            n3ds_log(s, "APT: library applet %03x started, closing it at once", app);
+        a->lib_appid = 0;
+        post_param_data(s, app, APTCMD_WAKEUP_EXIT, st, size, mo > 0 ? (u16)mo : 0);
+        reply(cmd, id, 1, 0, R_OK);
+        return;
+    }
     case 0x000B:   /* InquireNotification: nothing happened */
         reply(cmd, id, 2, 0, R_OK);
         cmd[2] = 0;

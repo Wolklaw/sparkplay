@@ -77,6 +77,33 @@ typedef struct n3ds_pica {
     u64 draws, triangles;         /* counters for the test tools */
 } n3ds_pica;
 
+/* Fragment lighting, read from the registers once per draw call (pica_light.c) */
+typedef struct {
+    float spec0[3], spec1[3], diffuse[3], ambient[3];
+    float pos[3], spot[3];
+    float da_bias, da_scale;
+    u32 id;
+    int directional, two_sided, spot_on, dist_on;
+} pica_light;
+
+typedef struct {
+    int on, n;
+    pica_light l[8];
+    float ambient[3];
+    u32 has;                      /* tables in use */
+    int rg_from_rr;
+    int abs[7];
+    u32 input[7];
+    float scale[7];
+    u32 fresnel, bump_unit, bump_mode;
+    int renorm, clamp_highlights;
+    const u32 (*lut)[256];
+} pica_lighting;
+
+void pica_light_setup(const n3ds_pica *p, pica_lighting *L);
+void pica_light_fragment(const pica_lighting *L, const float quat[4], const float view[3],
+                         const u8 tex[3][4], u8 pri[4], u8 sec[4]);
+
 /* pica.c */
 float pica_f24(u32 v);
 void pica_vertex_out(n3ds *s, const pica_vertex *v);   /* primitive assembly */

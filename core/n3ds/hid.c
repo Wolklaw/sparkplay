@@ -5,8 +5,8 @@
  * newest entry. Layout (3dbrew, "HID Shared Memory"):
  *   0x000 pad:   tick, previous tick, newest index (0x10), raw state (0x1C), raw circle
  *                pad (0x20); 8 entries of 0x10 at 0x28: held, pressed, released, x, y
- *   0x0A8 touch: tick, previous tick, newest index (0xB8); 8 entries of 8 at 0xC8:
- *                x, y, valid
+ *   0x0A8 touch: tick, previous tick, newest index (0xB8), raw state (0xC0); 8 entries
+ *                of 8 at 0xC8: x, y, valid
  *   0x108 accelerometer: same header, 8 entries of 6 at 0x128: x, y, z
  *   0x158 gyroscope: same header, 32 entries of 6 at 0x178 */
 #include "n3ds.h"
@@ -65,10 +65,12 @@ void hid_update(n3ds *s) {
     put16(e + 14, (u16)h->circle_y);
 
     i = ring_next(sh + 0xA8, now, 8);
-    e = sh + 0xC8 + i * 8;
-    put16(e, h->touching ? h->touch_x : 0);
-    put16(e + 2, h->touching ? h->touch_y : 0);
-    put32(e + 4, h->touching);
+    for (int k = 0; k < 2; k++) {
+        e = k ? sh + 0xC0 : sh + 0xC8 + i * 8;
+        put16(e, h->touching ? h->touch_x : 0);
+        put16(e + 2, h->touching ? h->touch_y : 0);
+        put32(e + 4, h->touching);
+    }
 
     /* the console lies flat and still: gravity only, no turning */
     static const s16 accel[3] = {0, 0, -512}, gyro[3] = {0, 0, 0};
@@ -130,6 +132,35 @@ void hid_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
     case 0x0017:   /* GetSoundVolume */
         reply(cmd, id, 2, 0, R_OK);
         cmd[2] = 0x3F;
+        return;
+    }
+    ipc_stub(s, ses, cmd);
+}
+
+/* ir:USER, the infrared port games use for the Circle Pad Pro. Nothing is ever on the
+ * other end: the game gets its events, they never fire, and every other command
+ * succeeds without doing anything (3dbrew, "IR Services"). */
+void ir_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
+    n3ds_hid *h = &s->hid;
+    u32 id = cmd[0] >> 16;
+    switch (id) {
+    case 0x000A:   /* GetReceiveEvent */
+    case 0x000B:   /* GetSendEvent */
+    case 0x000C: { /* GetConnectionStatusEvent */
+        u16 *ev = &h->ir_events[id - 0x000A];
+        if (!*ev) {
+            int o = kernel_new_event(s, RESET_ONESHOT);
+            if (o > 0) *ev = (u16)o;
+        }
+        u32 handle = *ev ? kernel_handle_to(s, *ev) : 0;
+        reply(cmd, id, 1, 2, handle ? R_OK : R_OUT_OF_HANDLES);
+        cmd[2] = 0;   /* copy one handle */
+        cmd[3] = handle;
+        return;
+    }
+    case 0x0013:   /* GetConnectionStatus: not connected */
+        reply(cmd, id, 2, 0, R_OK);
+        cmd[2] = 0;
         return;
     }
     ipc_stub(s, ses, cmd);

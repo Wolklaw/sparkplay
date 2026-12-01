@@ -27,6 +27,7 @@ static const struct {
     {"gsp::Gpu", gsp_service},
     {"hid:USER", hid_service},
     {"hid:SPVR", hid_service},
+    {"ir:USER", ir_service},
     {"dsp::DSP", dsp_service},
     {"cfg:u", cfg_service},
     {"cfg:s", cfg_service},

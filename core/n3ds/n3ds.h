@@ -135,6 +135,8 @@ typedef struct {
     u32 param_sender, param_cmd, param_size;
     u16 param_handle_obj;
     u8 param[0x1000];
+    u32 lib_appid;                         /* library applet the game prepared, 0 = none */
+    u16 capture_obj;                       /* the screen capture block it got back */
 } n3ds_apt;
 
 /* GSP: the GPU service. The game queues GPU work in a shared page and hears back
@@ -166,6 +168,7 @@ typedef struct {
     s16 circle_x, circle_y;       /* -156..156 */
     u16 touch_x, touch_y;
     u8 touching;
+    u16 ir_events[3];             /* ir:USER receive, send, connection status: never fire */
 } n3ds_hid;
 
 /* dsp::DSP: the audio processor. Its firmware isn't run yet: we answer the pipe
@@ -254,6 +257,7 @@ struct n3ds {
     n3ds_fs fs;
     n3ds_gsp gsp;
     n3ds_hid hid;
+    char keyboard_text[64];       /* what the software keyboard types (ASCII); "" = a default */
     n3ds_dsp audio;               /* dsp::DSP state; s->dsp is its memory */
     n3ds_cfg cfg;
     struct n3ds_pica *pica;       /* the GPU (pica.h) */
@@ -341,6 +345,7 @@ void gsp_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void gsp_vblank(n3ds *s);   /* end of a frame: both screens' vblank interrupts */
 void hid_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void hid_update(n3ds *s);   /* end of a frame: the input the frontend set, to the game */
+void ir_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_update(n3ds *s);   /* end of a frame: the audio frames that went by */
 void cfg_service(n3ds *s, n3ds_obj *session, u32 *cmd);
