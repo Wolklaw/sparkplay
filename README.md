@@ -135,8 +135,7 @@ and a little short of full speed on 2.
 
 Not done yet: the fog and smoke some games draw with "gas" rendering, and full speed on 2-core PCs.
 
-> Our 3DS emulator is on `main` and comes with the next release. Release 0.3.0 runs every 3DS game through
-> Azahar's engine.
+> Our 3DS emulator came in Spark Play 0.4.0. Earlier releases run every 3DS game through Azahar's engine.
 
 Where our emulator can't run something, Spark Play uses Azahar's engine, in the same Spark Play window: for
 `.3dsx` homebrew, for files ours can't open, for Play Together, and for every game if you turn off
