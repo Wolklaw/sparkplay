@@ -12,6 +12,8 @@
  *           with 16-bit samples, 4 YUYV 4:2:2 in one stream
  *   output  0 RGBA8, 1 RGB8, 2 RGB5A1, 3 RGB565, in the GPU's texture byte order
  *   block   0 lines one after another, 1 8x8 tiles like a texture, 8 lines at a time
+ *   rotation  0 none, then 90, 180 and 270 degrees clockwise. The whole picture turns, so
+ *             a quarter turn sends out an image as wide as the input was tall
  *   coefficients  8 signed 8.8 values: Y, V to R, V to G, U to G, U to B, then the R, G
  *                 and B offsets (in 1/32):
  *     R = (c0 Y + c1 V + 8 c5) >> 8
@@ -134,12 +136,12 @@ static void convert(n3ds *s) {
         n3ds_log(s, "y2r: can't convert %ux%u", w, h);
         return;
     }
-    if (y->rotation)
-        n3ds_log(s, "y2r: rotation %u not done, converting unrotated", y->rotation);
     u32 bpp = y->out_fmt == 0 ? 4 : y->out_fmt == 1 ? 3 : 2;
-    u32 hh = y->block ? (h + 7) & ~7u : h;   /* tiles cover whole 8-line strips */
+    u32 rot = y->rotation & 3, quarter = rot & 1;
+    u32 ow = quarter ? h : w, oh = quarter ? w : h;          /* the picture sent out */
+    if (y->block) ow = (ow + 7) & ~7u, oh = (oh + 7) & ~7u;  /* tiles: whole 8x8 blocks */
     u8 *py = calloc((size_t)w * h, 3), *pu = py + (size_t)w * h, *pv = pu + (size_t)w * h;
-    u8 *out = calloc((size_t)w * hh, bpp);
+    u8 *out = calloc((size_t)ow * oh, bpp);
     if (!py || !out || !read_input(s, y, w, h, py, pu, pv)) {
         free(py); free(out);
         return;
@@ -151,12 +153,14 @@ static void convert(n3ds *s) {
             u8 r = clamp8((c[0] * Y + c[1] * V + 8 * c[5]) >> 8);
             u8 g = clamp8((c[0] * Y - c[2] * V - c[3] * U + 8 * c[6]) >> 8);
             u8 b = clamp8((c[0] * Y + c[4] * U + 8 * c[7]) >> 8);
-            u32 at = y->block ? ((j & ~7u) * w + (i & ~7u) * 8 + pica_morton(i & 7, j & 7))
-                              : j * w + i;
+            u32 x = rot == 0 ? i : rot == 1 ? h - 1 - j : rot == 2 ? w - 1 - i : j;
+            u32 z = rot == 0 ? j : rot == 1 ? i : rot == 2 ? h - 1 - j : w - 1 - i;
+            u32 at = y->block ? ((z & ~7u) * ow + (x & ~7u) * 8 + pica_morton(x & 7, z & 7))
+                              : z * ow + x;
             encode(y, out + at * bpp, r, g, b);
         }
     }
-    scatter(s, &y->out, out, w * hh * bpp);
+    scatter(s, &y->out, out, ow * oh * bpp);
     free(py);
     free(out);
 }

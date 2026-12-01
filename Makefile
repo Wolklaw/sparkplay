@@ -102,6 +102,12 @@ build/n3ds_gs: tests/n3ds/gs_test.c core/n3ds/pica.c core/n3ds/pica_shader.c $(w
 	@mkdir -p build
 	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/gs_test.c core/n3ds/pica_shader.c -lm
 
+# Checks the YUV to RGB converter's rotations and layouts: build/n3ds_y2r
+n3ds-y2r: build/n3ds_y2r
+build/n3ds_y2r: tests/n3ds/y2r_test.c core/n3ds/y2r.c $(wildcard core/n3ds/*.h)
+	@mkdir -p build
+	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/y2r_test.c -lm
+
 # Decodes an ADTS AAC file with the core's AAC decoder: build/n3ds_aac in.aac out.raw
 n3ds-aac: build/n3ds_aac
 build/n3ds_aac: tests/n3ds/aac_test.c core/n3ds/aac.c core/n3ds/aac_tables.c $(wildcard core/n3ds/*.h)
@@ -117,4 +123,4 @@ build/n3ds_jit: tests/n3ds/jit_test.c core/n3ds/arm11.c core/n3ds/arm11_jit.c co
 clean:
 	rm -rf build
 
-.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac n3ds-proctex n3ds-gs n3ds-jit
+.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac n3ds-proctex n3ds-gs n3ds-y2r n3ds-jit
