@@ -404,12 +404,12 @@ class Library:
         self.link_btn.set_text("Play together")
         lines = []
         for i in range(1, 5):
-            if not os.path.isdir(n3ds.user_dir(i)):
+            if not n3ds.console_started(i):
                 if i == self.slot:
                     lines.append(f"{i}  new console")
                 continue
-            name = n3ds.console_name(i) or "not started yet"
-            where = n3ds.save_dir(g.info.get("title_id"), i)
+            name = n3ds.console_name(i) or f"console {i}"
+            where = n3ds.game_save(g.info.get("title_id"), i, self.settings)
             if where:
                 when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(where)))
                 lines.append(f"{i}  {name:<10}  save {when}")
@@ -420,14 +420,17 @@ class Library:
         together = None
         if g.info.get("encrypted"):
             problem = "This dump is encrypted. Only decrypted dumps run."
-        elif not (retro.engine_library() and retro.host_library()):
+        elif not n3ds.play_engine(g.path, self.settings):
             problem = "The 3DS engine isn't installed. Run the installer again."
-        if not problem and not n3ds.engine():
+        if not problem and not (n3ds.engine() and retro.engine_library()
+                                and retro.host_library()):
             together = "Play together for 3DS isn't installed in this copy."
         self.play_btn.set_enabled(problem is None)
         self.link_btn.set_enabled(problem is None and together is None)
-        self.play_hint.config(text=problem or together or "For a second window, pick another "
-                              "console and press Play again.",
+        engine = ("Runs on Spark Play's own 3DS engine. "
+                  if n3ds.play_engine(g.path, self.settings) == "spark" else "")
+        self.play_hint.config(text=problem or together or engine + "For a second window, pick "
+                              "another console and press Play again.",
                               fg=T["pink"] if problem else T["dim"])
 
     def set_status(self, text, bad=False):
@@ -580,6 +583,10 @@ class Settings(tk.Toplevel):
         Toggle(self, "Sound from every window, not just the active one",
                st.get("audio_all_windows", False),
                lambda v: self._set("audio_all_windows", v), lib.f_label).pack(
+            anchor="w", padx=ip, pady=(round(6 * s), 0))
+        Toggle(self, "3DS: Spark Play's own engine (off: Azahar's)",
+               st.get("3ds_engine", "spark") == "spark",
+               lambda v: self._set("3ds_engine", "spark" if v else "azahar"), lib.f_label).pack(
             anchor="w", padx=ip, pady=(round(6 * s), 0))
         tk.Label(self, text="Saves: " + paths.SAVES.replace(paths.HOME, "~"),
                  bg=T["panel"], fg=T["dim"], font=lib.f_small, anchor="w").pack(

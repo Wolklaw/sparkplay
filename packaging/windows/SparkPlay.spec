@@ -12,8 +12,9 @@ ICON = os.path.join(ROOT, "packaging", "icons", "spark-play.ico")
 VERSION = os.path.join(ROOT, "build", "version_info.txt")
 
 binaries = [(os.path.join(LIBS, name), "sparkplay")
-            for name in ("sparkcore.dll", "sparkretro.dll", "SDL3.dll", "azahar_libretro.dll")]
-datas = []
+            for name in ("sparkcore.dll", "sparkretro.dll", "spark3ds.dll", "SDL3.dll",
+                         "azahar_libretro.dll")]
+datas = [(os.path.join(LIBS, name), "sparkplay") for name in ("sparkfont.bcfnt", "sparkfont-LICENSE")]
 if os.path.isdir(os.path.join(LIBS, "azahar")):
     datas.append((os.path.join(LIBS, "azahar"), os.path.join("sparkplay", "azahar")))
 datas.append((os.path.join(LIBS, "THIRD-PARTY.md"), "."))

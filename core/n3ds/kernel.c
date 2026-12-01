@@ -38,6 +38,20 @@ static void remove_timer(n3ds *s, int obj) {
         }
 }
 
+/* Reads or writes len bytes at off in a shared memory block; 0 if out of range */
+int kernel_shm_io(n3ds *s, n3ds_obj *o, u32 off, void *buf, u32 len, int write) {
+    if (!o || off > o->u.shm.size || len > o->u.shm.size - off) return 0;
+    if (o->u.shm.app_va) {
+        u32 va = o->u.shm.app_va + off;
+        return (write ? mem_copy_out(s, va, buf, len) : mem_copy_in(s, buf, va, len)) == len;
+    }
+    u8 *h = mem_phys(s, o->u.shm.paddr + off, len);
+    if (!h) return 0;
+    if (write) memcpy(h, buf, len);
+    else memcpy(buf, h, len);
+    return 1;
+}
+
 void kernel_obj_put(n3ds *s, int obj) {
     n3ds_obj *o = &s->objs[obj];
     if (!o->refs || --o->refs) return;
@@ -122,6 +136,18 @@ int kernel_new_shmem(n3ds *s, u32 size, u32 other_perm) {
     o->u.shm.my_perm = MP_RW;
     o->u.shm.other_perm = other_perm;
     return obj;
+}
+
+u32 kernel_free_area(n3ds *s, u32 lo, u32 hi, u32 size) {
+    size = (size + 0xFFF) & ~0xFFFu;
+    if (!size || lo & 0xFFF || hi < lo || size > hi - lo) return 0;
+    for (u32 a = lo; size <= hi - a; a += 0x1000) {
+        u32 k = 0;
+        while (k < size && s->page_state[(a + k) >> 12] == MS_FREE) k += 0x1000;
+        if (k == size) return a;
+        a += k;   /* past the used page */
+    }
+    return 0;
 }
 
 int kernel_obj_index(n3ds *s, u32 handle, int type) {
@@ -375,10 +401,13 @@ void kernel_run_due(n3ds *s, u64 now) {
         }
     }
     gsp_run_due(s, now);
+    dsp_run_due(s, now);
 }
 
 u64 kernel_next_event(n3ds *s) {
     u64 next = gsp_next_event(s);
+    u64 audio = dsp_next_event(s);
+    if (audio < next) next = audio;
     for (int i = 0; i < s->timer_count; i++) {
         n3ds_obj *o = &s->objs[s->timers[i]];
         if (o->u.tm.active && o->u.tm.next < next) next = o->u.tm.next;
@@ -539,13 +568,9 @@ static u32 map_block(n3ds *s, n3ds_obj *o, u32 addr, u32 perm) {
     }
     if (o->u.shm.mapped_at) return R_INVALID_COMBINATION;
     if (addr & 0xFFF) return R_MISALIGNED_ADDRESS;
+    if (!addr) addr = o->u.shm.fixed_va;
     if (!addr) {   /* find room in the shared memory area */
-        for (u32 a = N3DS_SHMEM_VADDR; a + size <= N3DS_SHMEM_END; a += 0x1000) {
-            u32 k = 0;
-            while (k < size && s->page_state[(a + k) >> 12] == MS_FREE) k += 0x1000;
-            if (k == size) { addr = a; break; }
-            a += k;
-        }
+        addr = kernel_free_area(s, N3DS_SHMEM_VADDR, N3DS_SHMEM_END, size);
         if (!addr) return R_OUT_OF_MEMORY;
     }
     for (u32 k = 0; k < size; k += 0x1000)
@@ -564,8 +589,8 @@ void kernel_svc(void *user, arm11 *cpu, u32 imm) {
     u32 n = imm & 0xFF;
     int me = s->cur;
     if (s->trace)
-        n3ds_log(s, "svc %02x %s (%08x %08x %08x %08x) pc %08x thread %u", n, svc_name(n), r[0],
-                 r[1], r[2], r[3], cpu->pc, s->threads[me].id);
+        n3ds_log(s, "svc %02x %s (%08x %08x %08x %08x) pc %08x lr %08x thread %u", n, svc_name(n), r[0],
+                 r[1], r[2], r[3], cpu->pc, r[14], s->threads[me].id);
 
     switch (n) {
     case 0x01: {   /* ControlMemory */
@@ -839,7 +864,10 @@ void kernel_svc(void *user, arm11 *cpu, u32 imm) {
     case 0x32: {   /* SendSyncRequest */
         n3ds_obj *o = kernel_obj(s, r[0], KO_SESSION);
         if (!o) { r[0] = R_INVALID_HANDLE; break; }
+        s->ipc_busy_ns = 0;
         r[0] = ipc_request(s, o);
+        if (s->ipc_busy_ns > 0) sleep_thread(s, s->ipc_busy_ns);
+        s->ipc_busy_ns = 0;
         break;
     }
     case 0x35:     /* GetProcessId */

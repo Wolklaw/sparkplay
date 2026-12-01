@@ -66,11 +66,18 @@ struct arm11 {
     int excl_valid;
 
     u8 **pt;          /* ARM_PAGES entries; host memory for each 4 KB page, or NULL */
+    u8 **wpt;         /* the same for writes (pt unless set apart: a page can be readable only) */
     arm11_hooks hooks;
     void *user;
 
     u64 ticks;        /* instructions executed (kept current while running, for hooks) */
     int stop;         /* set by a hook to leave arm11_run early (e.g. the thread waits) */
+
+    struct arm11_jit *jit;   /* compiled code (arm11_jit.c), NULL when interpreting */
+    u8 *code_pages;   /* per page: bit 0 = the JIT compiled from it, so it is write-protected;
+                       * the rest counts how often its code was rewritten */
+    u64 jit_end;      /* while running: ticks the slice ends at (linked blocks check it) */
+    void *jit_link;   /* the jump a block left through, for jit_find to link (or NULL) */
 
     /* the host's floating point state, kept while the guest's is loaded (see vfp.c) */
     _Alignas(16) unsigned char host_fp[64];
@@ -78,10 +85,31 @@ struct arm11 {
 };
 
 void arm11_init(arm11 *c, u8 **page_table, const arm11_hooks *hooks, void *user);
+void arm11_free(arm11 *c);   /* what arm11_init allocated (the JIT's memory) */
 void arm11_reset(arm11 *c, u32 entry, int thumb);
 /* Runs up to n instructions (fewer if a hook sets stop). Returns how many ran. */
 s64 arm11_run(arm11 *c, s64 n);
 void arm11_branch(arm11 *c, u32 addr);   /* addr bit 0 selects Thumb */
+
+/* The JIT turns guest code into host code on x86-64 hosts; elsewhere, or when
+ * SPARK_N3DS_JIT=0, everything is interpreted. Both give the same results, instruction
+ * for instruction. Compiled code is found by address and notices remapped memory by
+ * itself.
+ *
+ * Code the guest rewrites is caught by write protection: the JIT clears the wpt entry of
+ * every page it compiles from, and whoever rebuilds wpt entries must keep them clear while
+ * arm11_code_page says so. A guest write there then reaches the write hook, which calls
+ * arm11_code_written before doing the write: that drops the page's compiled code, lifts
+ * the protection (the hook puts the wpt entry back) and ends the running block after the
+ * current instruction. Code that host code rewrites in place, without going through wpt,
+ * must be reported with arm11_jit_flush. */
+int arm11_set_jit(arm11 *c, int on);   /* 2: also check guest bytes on every entry.
+                                          * Returns 1 if compiled code is in use */
+void arm11_jit_flush(arm11 *c);
+static inline int arm11_code_page(const arm11 *c, u32 page) {
+    return c->code_pages && (c->code_pages[page] & 1);
+}
+int arm11_code_written(arm11 *c, u32 addr);   /* 1 if compiled code came from its page */
 
 /* The host floating point environment follows FPSCR (rounding, flush to zero) while
  * guest instructions run. arm11_run sets it up and puts the host's back on return, and
@@ -104,6 +132,29 @@ void vfp_two_reg(arm11 *c, u32 op);      /* FMDRR/FMRRD/FMSRR/FMRRS */
 void vfp_host_enter(arm11 *c);         /* load FPSCR's rounding and flush-to-zero */
 void vfp_host_leave(arm11 *c);         /* collect exception flags, restore the host's */
 void arm11_undefined(arm11 *c, u32 op);
+
+/* The interpreter's handler for an instruction (ARM: condition checked by the caller,
+ * except for the 0xF space, which the handler owns) */
+typedef void (*arm11_op)(arm11 *c, u32 op);
+arm11_op arm11_arm_op(u32 op);
+arm11_op arm11_thumb_op(u32 op);
+
+/* arm11_jit.c */
+typedef struct arm11_jit arm11_jit;
+typedef struct {
+    void (*fn)(arm11 *c);
+    const u8 *host;   /* the host page it was compiled from */
+    u32 key;          /* address | 1 for Thumb */
+    u32 n;            /* instructions */
+    u32 gen;          /* the page's generation when compiled (see jit_page_written) */
+    const u8 *link;   /* where other blocks jump in directly (it checks page, gen, ticks) */
+} jit_block;
+arm11_jit *jit_new(void);
+void jit_free(arm11_jit *j);
+void jit_clear(arm11_jit *j);
+const jit_block *jit_find(arm11 *c, u32 pc, int thumb);   /* NULL: interpret this one */
+int jit_set_verify(arm11_jit *j, int on);
+void jit_page_written(arm11_jit *j, u32 page);   /* drops the page's blocks */
 #endif
 
 #endif

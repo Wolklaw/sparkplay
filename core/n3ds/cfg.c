@@ -41,13 +41,26 @@ static void block(n3ds *s, u32 blk, u8 *out, u32 size) {
             out[3] = s->cfg.country;
         }
         return;
+    case 0x000B0001: { /* the country's name, UTF-16, 0x40 bytes for each of 16 languages */
+        const char *name = s->cfg.country == COUNTRY_USA ? "United States"
+                         : s->cfg.country == COUNTRY_CANADA ? "Canada" : "";
+        for (u32 lang = 0; lang < 16; lang++)
+            for (u32 i = 0; name[i] && i < 31 && lang * 0x40 + i * 2 + 1 < size; i++)
+                out[lang * 0x40 + i * 2] = (u8)name[i];
+        return;
+    }
+    case 0x000B0002:   /* the province's name (same layout): left empty */
+    case 0x000B0003:   /* the province's coordinates: left zero */
+        return;
     case 0x00070001:   /* sound output: stereo */
         if (size >= 1) out[0] = 1;
         return;
     case 0x000D0000:   /* accepted EULA version: the newest */
         if (size >= 2) out[0] = out[1] = 0x7F;
         return;
-    case 0x000F0004:   /* system model: old 3DS */
+    case 0x000F0004:   /* system model: New 3DS */
+        if (size >= 1) out[0] = 2;
+        return;
     case 0x00030001:   /* user time offset */
     case 0x000C0000:   /* parental controls: none */
     case 0x000C0001:
@@ -60,7 +73,7 @@ static void block(n3ds *s, u32 blk, u8 *out, u32 size) {
 /* GetConfigInfoBlk2/8: size, block id, then the output buffer's descriptor and address */
 static void get_block(n3ds *s, u32 *cmd, u32 id) {
     u32 size = cmd[1], blk = cmd[2], desc = cmd[3], addr = cmd[4];
-    u8 buf[0x400];
+    u8 buf[0x800];   /* the largest block, the country and province names */
     if (size > sizeof buf) size = sizeof buf;
     memset(buf, 0, size);
     block(s, blk, buf, size);
@@ -93,9 +106,9 @@ void cfg_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         reply(cmd, id, 2, 0, R_OK);
         cmd[2] = s->cfg.country == COUNTRY_CANADA || s->cfg.country == COUNTRY_USA;
         return;
-    case 0x0005:   /* GetSystemModel: old 3DS */
+    case 0x0005:   /* GetSystemModel: New 3DS */
         reply(cmd, id, 2, 0, R_OK);
-        cmd[2] = 0;
+        cmd[2] = 2;
         return;
     case 0x0006:   /* GetModelNintendo2DS: 1 = not a 2DS */
         reply(cmd, id, 2, 0, R_OK);

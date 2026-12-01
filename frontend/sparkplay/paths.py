@@ -35,6 +35,8 @@ DEFAULTS: Dict[str, Any] = {
     "audio_all_windows": False,
     "nintendo_buttons": True,  # pad: right face button = A (as on a Nintendo pad)
     "recent": {},             # rom path -> last played (unix time)
+    "3ds_engine": "spark",    # "spark" = our own 3DS core, "azahar" = Azahar's libretro build
+    "3ds_language": -1,       # the 3DS console's language; -1 = the game's region's own
 }
 
 

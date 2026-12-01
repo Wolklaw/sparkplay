@@ -413,6 +413,7 @@ def main(rom: str, slot: int) -> int:
         print(f"spark-play: console {slot} is already running; pick another console",
               file=sys.stderr)
         return 2
+    n3ds.save_to_azahar(rom, slot)
     try:
         game = Game(rom, slot, paths.load_settings())
     except (OSError, ValueError, RuntimeError) as e:

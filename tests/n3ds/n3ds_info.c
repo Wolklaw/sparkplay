@@ -2,7 +2,8 @@
  *   - the code decompresses to exactly the size the ExHeader gives
  *   - every file in the RomFS tree can be found again by its path, at the same place
  *
- *   build/n3ds_info game.3ds [-c code.bin] [-l]      (-l lists the RomFS files)
+ *   build/n3ds_info game.3ds [-c code.bin] [-l] [-x /romfs/path out]
+ *   (-l lists the RomFS files, -x copies one out)
  *
  * Exits 1 if anything doesn't check out. */
 #define _FILE_OFFSET_BITS 64
@@ -86,16 +87,44 @@ static void walk(walk_state *w, u32 dir_at, u32 plen, int depth) {
     }
 }
 
+/* Copies the RomFS file at path (ASCII) to out */
+static int extract(const n3ds_romfs *fs, FILE *f, const char *path, const char *out) {
+    u16 p[1024];
+    u32 n = 0;
+    while (path[n] && n < 1024) { p[n] = (u8)path[n]; n++; }
+    u64 off, size;
+    if (n3ds_romfs_find(fs, p, n, &off, &size)) {
+        printf("%s: not in the RomFS\n", path);
+        return 1;
+    }
+    FILE *o = fopen(out, "wb");
+    if (!o) { perror(out); return 1; }
+    u8 buf[65536];
+    int bad = 0;
+    for (u64 at = 0; at < size && !bad; ) {
+        u32 len = size - at < sizeof buf ? (u32)(size - at) : (u32)sizeof buf;
+        bad = read_file(f, off + at, buf, len) || fwrite(buf, 1, len, o) != len;
+        at += len;
+    }
+    if (fclose(o) || bad) { printf("%s: couldn't copy it out\n", path); return 1; }
+    printf("%s: %llu bytes to %s\n", path, (unsigned long long)size, out);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    const char *path = NULL, *code_out = NULL;
+    const char *path = NULL, *code_out = NULL, *x_path = NULL, *x_out = NULL;
     int list = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-c") && i + 1 < argc) code_out = argv[++i];
         else if (!strcmp(argv[i], "-l")) list = 1;
+        else if (!strcmp(argv[i], "-x") && i + 2 < argc) {
+            x_path = argv[++i];
+            x_out = argv[++i];
+        }
         else path = argv[i];
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_info game.3ds [-c code.bin] [-l]\n");
+        fprintf(stderr, "usage: n3ds_info game.3ds [-c code.bin] [-l] [-x /romfs/path out]\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -174,6 +203,7 @@ int main(int argc, char **argv) {
                    w->bad ? "  BROKEN" : "");
             bad += w->bad;
             free(w);
+            if (x_path) bad += extract(&fs, f, x_path, x_out);
             n3ds_romfs_close(&fs);
         }
     } else {

@@ -1,5 +1,6 @@
-"""3DS games, run as a New Nintendo 3DS XL by the 3DS engine (Azahar's, see README) inside
-Spark Play's own window (player3ds.py).
+"""3DS games, run as a New Nintendo 3DS XL inside Spark Play's own window: by Spark Play's own
+3DS core (core/n3ds, player3ds_spark.py), or by Azahar's libretro build (player3ds.py) when the
+settings ask for it or our core can't open the file.
 
 Each save slot is its own console: a folder with its own system memory, SD card, console ID and
 MAC address. Play Together still uses Azahar's own app, because that is where its local
@@ -155,8 +156,77 @@ def lock_console(slot: int):
     return fh
 
 
+# Spark Play's own core keeps each game's saves (save data and extra data) as one file per
+# console, and reads system data titles the user dumped from their own console.
+SYSTEM_DATA = os.path.join(CONSOLES, "system")
+
+
+def spark_save_path(title_id: int, slot: int) -> str:
+    return os.path.join(console_dir(slot), "Spark", "saves", f"{title_id:016x}.sav")
+
+
+def own_core(settings) -> bool:
+    """Whether single-player games run on Spark Play's own core."""
+    if settings.get("3ds_engine", "spark") != "spark":
+        return False
+    from . import core3ds
+    return core3ds.available()
+
+
+def play_engine(path: str, settings) -> Optional[str]:
+    """Which engine a game runs on alone: "spark", "azahar", or None if neither can."""
+    from . import retro
+    azahar = bool(retro.engine_library() and retro.host_library())
+    if own_core(settings) and not path.lower().endswith(".3dsx"):
+        return "spark"
+    return "azahar" if azahar else None
+
+
+def extdata_id(path: str) -> int:
+    """The game's own extra data id, from its extended header (0 if it has none)."""
+    low = path.lower()
+    try:
+        ncch = 0
+        if low.endswith((".3ds", ".cci")):
+            ncch = struct.unpack("<I", _read(path, 0x120, 4))[0] * 0x200
+        raw = _read(path, ncch + 0x200 + 0x230, 8)
+        return struct.unpack("<Q", raw)[0] if len(raw) == 8 else 0
+    except (OSError, struct.error):
+        return 0
+
+
+def game_save(title_id: Optional[int], slot: int, settings) -> Optional[str]:
+    """The game's newest save on this console, from either engine (each takes the other's
+    newer save when the game starts), if it has one."""
+    if not title_id:
+        return None
+    found = [p for p in (spark_save_path(title_id, slot), save_dir(title_id, slot))
+             if p and os.path.exists(p)]
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def save_to_azahar(rom: str, slot: int) -> None:
+    """Before Azahar runs a game: hand it our core's save if that one is newer."""
+    tid = sniff(rom).get("title_id")
+    if not tid:
+        return
+    from . import save3ds
+    try:
+        msg = save3ds.into_azahar(slot, tid, spark_save_path(tid, slot))
+    except OSError as e:
+        msg = f"couldn't copy the save to Azahar ({e.strerror})"
+    if msg:
+        print(f"spark-play: {msg}", file=sys.stderr)
+
+
+def console_started(slot: int) -> bool:
+    """Whether either engine has run a game on this console yet."""
+    return (os.path.isdir(user_dir(slot))
+            or os.path.isdir(os.path.join(console_dir(slot), "Spark")))
+
+
 def save_dir(title_id: Optional[int], slot: int) -> Optional[str]:
-    """Where a game keeps its save on this console's SD card, if it has one yet."""
+    """Where Azahar keeps a game's save on this console's SD card, if it has one yet."""
     if not title_id:
         return None
     high, low = title_id >> 32, title_id & 0xFFFFFFFF
@@ -429,6 +499,8 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
                   file=sys.stderr)
             return 2
         locks.append(fh)
+    for rom, slot in zip(roms, slots):
+        save_to_azahar(rom, slot)
 
     procs: List[subprocess.Popen] = []
     room = None
@@ -501,6 +573,25 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
 
 
 
+def play_one(rom: str, slot: int) -> int:
+    settings = paths.load_settings()
+    which = play_engine(rom, settings)
+    if which == "spark":
+        from . import player3ds_spark
+        code = player3ds_spark.main(rom, slot, settings)
+        if code != player3ds_spark.CANT_OPEN:
+            return code
+        which = play_engine(rom, dict(settings, **{"3ds_engine": "azahar"}))
+        if not which:
+            return 1
+        print("spark-play: trying Azahar's engine instead", file=sys.stderr)
+    if which is None:
+        print("spark-play: no 3DS engine is installed (run the installer again)", file=sys.stderr)
+        return 1
+    from . import player3ds
+    return player3ds.main(rom, slot)
+
+
 def play_alone(roms: List[str], slots: List[int]) -> int:
     """Each game in Spark Play's own window. The engine runs once per process, so every game
     after the first gets a process of its own."""
@@ -509,8 +600,7 @@ def play_alone(roms: List[str], slots: List[int]) -> int:
         children.append(subprocess.Popen(paths.self_command() + ["play", rom, "--slots",
                                                                  str(slot)],
                                          env=paths.self_env(), stdin=subprocess.DEVNULL))
-    from . import player3ds
-    code = player3ds.main(roms[0], slots[0])
+    code = play_one(roms[0], slots[0])
     for p in children:
         code = code or p.wait()
     return code

@@ -27,10 +27,14 @@ static const struct {
     {"gsp::Gpu", gsp_service},
     {"hid:USER", hid_service},
     {"hid:SPVR", hid_service},
+    {"ir:USER", ir_service},
+    {"ir:rst", irrst_service},
     {"dsp::DSP", dsp_service},
     {"cfg:u", cfg_service},
     {"cfg:s", cfg_service},
     {"cfg:i", cfg_service},
+    {"ldr:ro", ro_service},
+    {"y2r:u", y2r_service},
     {"fs:file", fs_file_service},   /* sessions fs: hands out, never through srv: */
     {"fs:dir", fs_dir_service},
 };

@@ -25,6 +25,16 @@ def libraries() -> bool:
         print(f"FAIL 3ds host: {e}")
         ok = False
     print(f"3ds engine: {retro.engine_library() or 'not installed'}")
+    from . import core3ds
+    try:
+        core3ds.lib()
+        print(f"3ds core: {core3ds.library_path()}")
+    except (OSError, AttributeError) as e:
+        print(f"FAIL 3ds core: {e}")
+        ok = False
+    font = core3ds.font_path()
+    print(f"3ds font: {font}" if font else "FAIL 3ds font: sparkfont.bcfnt not found")
+    ok = ok and bool(font)
     return ok
 
 
