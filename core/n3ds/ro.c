@@ -235,11 +235,13 @@ static void bind_module_imports(n3ds *s, const n3ds_ro_mod *m, const n3ds_ro_mod
             u32 idx = rd(s, e[1] + k * 8), list = rd(s, e[1] + k * 8 + 4);
             u32 v = 0;
             if (x && idx < hdr(s, x, H_IEXP + 4)) v = tag_addr(s, x, rd(s, hdr(s, x, H_IEXP) + idx * 4));
+            if (!v && x && s->trace) n3ds_log(s, "ldr:ro: %s: %s export %u missing", m->name, name, idx);
             patch_list(s, m, list, v ? v : fallback);
         }
         for (u32 k = 0; k < e[4] && k < MAX_CHAIN; k++) {   /* by segment tag */
             u32 tag = rd(s, e[3] + k * 8), list = rd(s, e[3] + k * 8 + 4);
             u32 v = x ? tag_addr(s, x, tag) : 0;
+            if (!v && x && s->trace) n3ds_log(s, "ldr:ro: %s: %s tag %08x missing", m->name, name, tag);
             patch_list(s, m, list, v ? v : fallback);
         }
     }
@@ -255,6 +257,7 @@ static void bind_named_imports(n3ds *s, const n3ds_ro_mod *m, const n3ds_ro_mod 
         rd_str(s, rd(s, at), name, sizeof name);
         if (only && !find_sym(only, name)) continue;
         u32 v = find_named(s, name, skip);
+        if (!v && !only && s->trace) n3ds_log(s, "ldr:ro: %s: %s not exported (-> %08x)", m->name, name, fallback);
         patch_list(s, m, rd(s, at + 4), v ? v : fallback);
     }
 }
@@ -473,6 +476,9 @@ static u32 ro_load(n3ds *s, const u32 *cmd, u32 *fixed) {
     read_syms(s, m);
     s->ro.count++;
     if (autolink) link_module(s, m);
+    /* The game copies the data segment out of the module into its buffer once the load
+     * returns, so the module has to hold the patched values too */
+    if (data_len && data_at + data_len <= size) mem_move(s, va + data_at, data, data_len);
     write_chain(s);
     if (s->trace)
         n3ds_log(s, "ldr:ro: %s at %08x (%u bytes, data %08x+%x, bss %08x+%x)", m->name, va, size,

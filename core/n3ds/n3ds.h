@@ -204,6 +204,7 @@ typedef struct {
 typedef struct {
     u32 kind, key;                /* archive id (4 = save data, 6 = extra data), extdata id */
     int exists;                   /* formatted / created */
+    u32 fmt_size, fmt_dirs, fmt_files, fmt_dup;   /* as formatted, for GetFormatInfo */
     n3ds_fs_node *nodes;
     int count;
     int dirty;                    /* changed since the frontend last saved it */
@@ -328,6 +329,15 @@ void n3ds_run_frame(n3ds *s);
  * before the first frame. The core keeps its own copy. Returns 0, or -1 if the data
  * isn't a font it can use (the games that need one then stop when they ask for it). */
 int n3ds_set_shared_font(n3ds *s, const void *data, u32 size);
+/* Saves: the game's save data and extra data travel as one blob the frontend keeps in a
+ * file. n3ds_save_set loads one before the first frame (0, or -1 if it isn't a save
+ * blob; the core then starts with no saves). n3ds_save_dirty says the game wrote since
+ * the last n3ds_save_get, which returns a new blob (free it with n3ds_save_free) and
+ * marks everything saved. */
+int n3ds_save_set(n3ds *s, const void *data, u32 size);
+int n3ds_save_dirty(n3ds *s);
+void *n3ds_save_get(n3ds *s, u32 *size);
+void n3ds_save_free(void *blob);
 
 /* ───────────── internal ───────────── */
 void n3ds_log(n3ds *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

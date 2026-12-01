@@ -506,8 +506,14 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         int save = id == 0x080F || cmd[1] == ARCH_SAVEDATA;
         n3ds_fs_store *st = save ? store_for(s, ARCH_SAVEDATA, 0, 1) : NULL;
         if (st) {
+            const u32 *a = id == 0x080F ? cmd + 1 : cmd + 4;   /* blocks, dirs, files, buckets x2, dup */
             store_clear(st);
             st->exists = 1;
+            st->fmt_size = a[0] * 512;
+            st->fmt_dirs = a[1];
+            st->fmt_files = a[2];
+            st->fmt_dup = a[5] & 0xFF;
+            if (s->trace) n3ds_log(s, "fs: format save data, %u blocks, %u dirs, %u files, dup %u", a[0], a[1], a[2], a[5]);
         }
         reply(cmd, id, 1, 0, st ? R_OK : R_FS_BAD_ARCHIVE);
         return;
@@ -518,19 +524,26 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
             !read_path(s, cmd[2], cmd[3], cmd[5], path, sizeof path, bin, &binlen) && binlen >= 8)
             memcpy(&key, bin + 4, 4);   /* media type, id low, id high */
         n3ds_fs_store *st = store_for(s, cmd[1], key, 0);
-        reply(cmd, id, 5, 0, st && st->exists ? R_OK : R_FS_NOT_FORMATTED);
-        cmd[2] = 0x80000;   /* total size */
-        cmd[3] = 16;        /* directories */
-        cmd[4] = 64;        /* files */
-        cmd[5] = 0;         /* duplicate data */
+        int ok = st && st->exists;
+        reply(cmd, id, 5, 0, ok ? R_OK : R_FS_NOT_FORMATTED);
+        cmd[2] = ok ? st->fmt_size : 0;    /* total size */
+        cmd[3] = ok ? st->fmt_dirs : 0;    /* directories */
+        cmd[4] = ok ? st->fmt_files : 0;   /* files */
+        cmd[5] = ok ? st->fmt_dup : 0;     /* duplicate data */
         return;
     }
     case 0x0851: { /* CreateExtSaveData(info inline: media, id low, id high, unknown, ...) */
         u32 key = cmd[2];
         n3ds_fs_store *st = store_for(s, ARCH_EXTSAVEDATA, key, 1);
-        if (st) {
+        if (st) {   /* then dirs, files, size limit (u64), icon size */
             store_clear(st);
             st->exists = 1;
+            st->fmt_dirs = cmd[5];
+            st->fmt_files = cmd[6];
+            st->fmt_size = cmd[7];
+            st->fmt_dup = 0;
+            if (s->trace) n3ds_log(s, "fs: create extdata %08x, %u dirs, %u files, limit %08x%08x, icon %u", key,
+                       cmd[5], cmd[6], cmd[8], cmd[7], cmd[9]);
         }
         reply(cmd, id, 1, 0, st ? R_OK : R_FS_TOO_MANY);
         return;
@@ -701,4 +714,126 @@ void fs_dir_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         return;
     }
     ipc_stub(s, ses, cmd);
+}
+
+/* ───────────── saves on the host ───────────── */
+
+/* All save data and extra data as one blob, little-endian:
+ *   "S3SV", version 1, store count
+ *   per store: archive id, extdata id, format size, dirs, files, duplicate flag, node count
+ *   per node: path length (u16), is_dir (u8), path (no NUL), size (u32), data
+ * Stores the game deleted are left out. */
+#define SAVE_MAGIC 0x56533353u   /* "S3SV" */
+
+static void put32(u8 **p, u32 v) { memcpy(*p, &v, 4); *p += 4; }
+
+int n3ds_save_dirty(n3ds *s) {
+    for (int i = 0; i < s->fs.nstores; i++)
+        if (s->fs.stores[i].dirty) return 1;
+    return 0;
+}
+
+void *n3ds_save_get(n3ds *s, u32 *size) {
+    u64 total = 12;
+    u32 nst = 0;
+    for (int i = 0; i < s->fs.nstores; i++) {
+        n3ds_fs_store *st = &s->fs.stores[i];
+        if (!st->exists) continue;
+        nst++;
+        total += 28;
+        for (int j = 0; j < st->count; j++)
+            if (st->nodes[j].path[0]) total += 7 + strlen(st->nodes[j].path) + st->nodes[j].size;
+    }
+    if (total > 0x7FFFFFFFu) return NULL;
+    u8 *buf = malloc((size_t)total), *p = buf;
+    if (!buf) return NULL;
+    put32(&p, SAVE_MAGIC);
+    put32(&p, 1);
+    put32(&p, nst);
+    for (int i = 0; i < s->fs.nstores; i++) {
+        n3ds_fs_store *st = &s->fs.stores[i];
+        if (!st->exists) continue;
+        u32 n = 0;
+        for (int j = 0; j < st->count; j++) n += st->nodes[j].path[0] != 0;
+        put32(&p, st->kind);
+        put32(&p, st->key);
+        put32(&p, st->fmt_size);
+        put32(&p, st->fmt_dirs);
+        put32(&p, st->fmt_files);
+        put32(&p, st->fmt_dup);
+        put32(&p, n);
+        for (int j = 0; j < st->count; j++) {
+            n3ds_fs_node *nd = &st->nodes[j];
+            if (!nd->path[0]) continue;
+            u16 len = (u16)strlen(nd->path);
+            memcpy(p, &len, 2);
+            p[2] = nd->is_dir;
+            p += 3;
+            memcpy(p, nd->path, len);
+            p += len;
+            put32(&p, nd->size);
+            if (nd->size) memcpy(p, nd->data, nd->size);
+            p += nd->size;
+        }
+    }
+    for (int i = 0; i < s->fs.nstores; i++) s->fs.stores[i].dirty = 0;
+    *size = (u32)total;
+    return buf;
+}
+
+void n3ds_save_free(void *blob) { free(blob); }
+
+/* Reads n bytes at *at, or fails if the blob is too short */
+static const u8 *take(const u8 *b, u32 size, u32 *at, u32 n) {
+    if (n > size - *at) return NULL;
+    const u8 *p = b + *at;
+    *at += n;
+    return p;
+}
+
+int n3ds_save_set(n3ds *s, const void *data, u32 size) {
+    const u8 *b = data, *p;
+    u32 at = 0, v[7];
+    if (!(p = take(b, size, &at, 12))) return -1;
+    memcpy(v, p, 12);
+    if (v[0] != SAVE_MAGIC || v[1] != 1 || v[2] > 8) return -1;
+    fs_free(s);
+    u32 nst = v[2];
+    for (u32 i = 0; i < nst; i++) {
+        if (!(p = take(b, size, &at, 28))) goto bad;
+        memcpy(v, p, 28);
+        if ((v[0] != ARCH_SAVEDATA && v[0] != ARCH_EXTSAVEDATA) || v[6] > 4096) goto bad;
+        n3ds_fs_store *st = store_for(s, v[0], v[1], 1);
+        if (!st || st->exists) goto bad;   /* the same store twice */
+        st->exists = 1;
+        st->fmt_size = v[2];
+        st->fmt_dirs = v[3];
+        st->fmt_files = v[4];
+        st->fmt_dup = v[5];
+        u32 nn = v[6];
+        for (u32 j = 0; j < nn; j++) {
+            u16 len;
+            u32 fsize;
+            char path[256];
+            if (!(p = take(b, size, &at, 3))) goto bad;
+            memcpy(&len, p, 2);
+            int is_dir = p[2] != 0;
+            if (len == 0 || len >= sizeof path || !(p = take(b, size, &at, len))) goto bad;
+            memcpy(path, p, len);
+            path[len] = 0;
+            if (path[0] != '/' || strlen(path) != len || node_find(st, path) >= 0) goto bad;
+            if (!(p = take(b, size, &at, 4))) goto bad;
+            memcpy(&fsize, p, 4);
+            if ((is_dir && fsize) || !(p = take(b, size, &at, fsize))) goto bad;
+            int k = node_add(st, path, is_dir);
+            if (k < 0 || node_resize(&st->nodes[k], fsize) < 0) goto bad;
+            if (fsize) memcpy(st->nodes[k].data, p, fsize);
+        }
+    }
+    if (at != size) goto bad;
+    for (int i = 0; i < s->fs.nstores; i++) s->fs.stores[i].dirty = 0;
+    return 0;
+bad:
+    fs_free(s);
+    return -1;
 }

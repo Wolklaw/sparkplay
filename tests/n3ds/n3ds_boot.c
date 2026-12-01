@@ -3,12 +3,14 @@
  * where it stopped.
  *
  *   build/n3ds_boot game.3ds [frames] [-t] [-s prefix] [-k frame:buttons]... [-T frame:x,y]... [-S frame]...
+ *                   [-P save.bin]
  *
  * -t logs every system call and request; -s writes both screens at the end to
  * prefix-top.png and prefix-bottom.png; -k holds buttons for 10 frames from the
  * given frame, for example -k 600:start or -k 900:a+up; -T touches the bottom
  * screen for 10 frames, for example -T 900:160,120; -S frame also writes the
- * screens at that frame, to prefix-frame-top.png and prefix-frame-bottom.png.
+ * screens at that frame, to prefix-frame-top.png and prefix-frame-bottom.png;
+ * -P loads the game's saves from a file (if it exists) and writes them back at the end.
  *
  * Exits 0 if it ran every frame, 1 if the game halted. */
 #define _FILE_OFFSET_BITS 64
@@ -171,6 +173,7 @@ int main(int argc, char **argv) {
     int trace = 0;
     const char *shot = NULL;
     const char *font = NULL;
+    const char *savefile = NULL;
     enum { MAX_DUMPS = 8, MAX_EVENTS = 512 };
     u32 dump_at[MAX_DUMPS], dump_len[MAX_DUMPS];
     int ndump = 0;
@@ -182,6 +185,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "-t")) trace = 1;
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "-F") && i + 1 < argc) font = argv[++i];
+        else if (!strcmp(argv[i], "-P") && i + 1 < argc) savefile = argv[++i];
         else if ((!strcmp(argv[i], "-m") && ndump == MAX_DUMPS) || (!strcmp(argv[i], "-k") && npress == MAX_EVENTS) ||
                  (!strcmp(argv[i], "-T") && ntouch == MAX_EVENTS) || (!strcmp(argv[i], "-S") && nshot == MAX_EVENTS)) {
             fprintf(stderr, "too many %s options\n", argv[i]);
@@ -239,6 +243,19 @@ int main(int argc, char **argv) {
         n3ds_destroy(s);
         fclose(f);
         return 2;
+    }
+    if (savefile) {
+        FILE *sf = fopen(savefile, "rb");
+        if (sf) {
+            fseeko(sf, 0, SEEK_END);
+            long n = (long)ftello(sf);
+            fseeko(sf, 0, SEEK_SET);
+            void *blob = n > 0 ? malloc((size_t)n) : NULL;
+            int ok = blob && fread(blob, 1, (size_t)n, sf) == (size_t)n && !n3ds_save_set(s, blob, (u32)n);
+            printf("saves: %s %s\n", ok ? "loaded" : "could not load", savefile);
+            free(blob);
+            fclose(sf);
+        }
     }
     g_s = s;
     s->log = print_line;
@@ -303,8 +320,20 @@ int main(int argc, char **argv) {
             if (n < 16) break;
         }
     }
+    if (savefile && n3ds_save_dirty(s)) {
+        u32 n;
+        void *blob = n3ds_save_get(s, &n);
+        FILE *sf = blob ? fopen(savefile, "wb") : NULL;
+        if (sf && fwrite(blob, 1, n, sf) == n) printf("saves: wrote %u bytes to %s\n", n, savefile);
+        else printf("saves: could not write %s\n", savefile);
+        if (sf) fclose(sf);
+        n3ds_save_free(blob);
+    }
     int halted = s->halted;
-    if (halted) printf("halted: %s\n", s->halt_reason);
+    if (halted) {
+        printf("halted: %s\n", s->halt_reason);
+        for (int r = 0; r < 16; r++) printf("r%-2d %08x%s", r, s->cpu.r[r], r % 4 == 3 ? "\n" : "  ");
+    }
     n3ds_destroy(s);
     fclose(f);
     return halted ? 1 : 0;
