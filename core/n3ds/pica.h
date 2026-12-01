@@ -15,11 +15,35 @@
 #define PICA_REGS 0x300
 #define PICA_MAX_THREADS 16   /* the rasterizer splits a draw call across at most this many */
 
+/* Shader registers as four-float vectors, in one file indexed the way instructions name
+ * sources: v0-v15 (0x00), r0-r15 (0x10), c0-c95 (0x20), then a zero and o0-o15 */
+typedef float pica_v4 __attribute__((vector_size(16)));
+typedef s32 pica_v4i __attribute__((vector_size(16)));
+#define PSH_ZERO 0x80
+#define PSH_OUT 0x81
+#define PSH_REGS (PSH_OUT + 16)
+
+/* An instruction decoded for the interpreter (pica_shader.c) */
+typedef struct {
+    u8 kind, dst, desc;
+    u8 s[3];                      /* source registers */
+    u8 rel, relsrc;               /* address register (1 a0.x, 2 a0.y, 3 aL) moving s[relsrc] */
+    u32 ins;
+} pica_sins;
+
+/* An operand descriptor decoded: shuffle and sign masks per source, the write mask */
+typedef struct {
+    pica_v4i sw[3], neg[3], mask;
+    u32 bits;
+} pica_sdesc;
+
 /* One shader unit's memory: the vertex shader and the geometry shader each have one */
 typedef struct {
     float f[96][4];               /* float constants c0-c95, as x, y, z, w */
     u32 code[4096];
     u32 desc[128];                /* operand descriptors */
+    pica_sins prog[4096];         /* code and desc, decoded as they were uploaded */
+    pica_sdesc sdesc[128];
     u32 fidx;                     /* float constant upload: next index, 32-bit mode */
     int f32;
     u32 fbuf[4];
@@ -49,6 +73,13 @@ typedef struct {
     float x, y, z, rw;            /* z = depth 0..1, rw = 1/w */
     float a[PV_COUNT];            /* attributes divided by w */
 } pica_wvert;
+
+/* A vertex shader's result: sorted by meaning, or raw for the geometry shader */
+#define PICA_VCHUNK 4096
+union pica_shaded {
+    pica_vertex v;
+    float out[16][4];
+};
 
 typedef struct n3ds_pica {
     u32 regs[PICA_REGS];
@@ -83,6 +114,15 @@ typedef struct n3ds_pica {
     int batching;
     n3ds_workers *workers;        /* rasterizer helper threads, started on first need */
     int workers_tried;
+
+    /* a draw call's vertices, shaded ahead of primitive assembly in chunks of
+     * PICA_VCHUNK: each index once (vstamp/vslot find repeats), on the helper threads */
+    u32 *vstamp, vgen;
+    u16 *vslot;
+    u32 *vorder;                  /* the chunk's vertices, as slots */
+    u32 *vuniq;                   /* each slot's index */
+    union pica_shaded *vshaded;
+    u8 *vbad;                     /* slots whose attributes lie outside memory */
 
     u64 draws, triangles;         /* counters for the test tools */
 } n3ds_pica;
@@ -148,16 +188,36 @@ static inline float pica_f16(u32 v) {
 }
 void pica_vertex_out(n3ds *s, const pica_vertex *v);   /* primitive assembly */
 
-/* pica_shader.c: runs the vertex shader on inputs v[16], fills out[16] */
+/* pica_shader.c */
+typedef void pica_emit_fn(void *user, float out[16][4], int vtx, int prim, int inv);
+typedef struct {
+    pica_v4 reg[PSH_REGS];
+    s32 a0[2], al;
+    int cmp[2];
+    u32 bools, ints[4];
+    int emit_vtx, emit_prim, emit_inv;   /* geometry shader: set by SETEMIT */
+    pica_emit_fn *emit;
+    void *user;
+} pica_shstate;
+
+/* after code word pc or descriptor i changes; _all after the whole unit does */
+void pica_shader_decode(pica_shader *sh, u32 pc);
+void pica_shader_decode_desc(pica_shader *sh, u32 i);
+void pica_shader_decode_all(pica_shader *sh);
+/* A vertex shader run on one thread's own state: setup once a draw (uniforms), then for
+ * each vertex fill reg[0..15] with its inputs and exec; outputs land in reg[PSH_OUT..] */
+void pica_vs_setup(const n3ds_pica *p, pica_shstate *st);
+void pica_vs_exec(const n3ds_pica *p, pica_shstate *st);
+/* runs the vertex shader on inputs v[16], fills out[16] */
 void pica_run_vs(n3ds_pica *p, float in[16][4], float out[16][4]);
 /* runs the geometry shader on v[16]; each EMIT calls emit with the outputs so far, the
  * vertex slot SETEMIT chose (0-2), and whether to finish a triangle (and its winding) */
-typedef void pica_emit_fn(void *user, float out[16][4], int vtx, int prim, int inv);
 void pica_run_gs(n3ds_pica *p, float in[16][4], pica_emit_fn *emit, void *user);
 
 /* pica_raster.c */
 void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c);
 void pica_flush(n3ds *s);   /* rasterizes the batch */
+n3ds_workers *pica_workers(n3ds_pica *p);   /* the helper threads, started on first use */
 
 /* pica_xfer.c: colour formats shared with display transfers */
 void pica_decode_color(u32 fmt, const u8 *p, u8 rgba[4]);

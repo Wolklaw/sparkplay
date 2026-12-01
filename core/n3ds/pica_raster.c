@@ -1072,6 +1072,16 @@ static void flush_part(void *ctx, int part, int parts) {
     for (u32 i = 0; i < j->n; i++) raster(j->rs, &j->tris[i * 3], &j->tris[i * 3 + 1], &j->tris[i * 3 + 2], part, parts);
 }
 
+n3ds_workers *pica_workers(n3ds_pica *p) {
+    if (!p->workers && !p->workers_tried) {
+        p->workers_tried = 1;
+        int cpus = workers_cpus();
+        if (cpus > PICA_MAX_THREADS) cpus = PICA_MAX_THREADS;
+        if (cpus > 1) p->workers = workers_new(cpus - 1);
+    }
+    return p->workers;
+}
+
 /* Below this many bounding-box pixels per draw call, waking the helpers costs more than it saves */
 #define THREAD_MIN_PX 4096.0f
 
@@ -1085,14 +1095,9 @@ void pica_flush(n3ds *s) {
     if (!rstate_setup(s, &rs)) return;
     flush_job j = {&rs, p->batch, n};
     if (px >= THREAD_MIN_PX && !reads_target(&rs)) {
-        if (!p->workers && !p->workers_tried) {
-            p->workers_tried = 1;
-            int cpus = workers_cpus();
-            if (cpus > PICA_MAX_THREADS) cpus = PICA_MAX_THREADS;
-            p->workers = workers_new(cpus - 1);
-        }
-        if (p->workers) {
-            workers_run(p->workers, flush_part, &j);
+        n3ds_workers *w = pica_workers(p);
+        if (w) {
+            workers_run(w, flush_part, &j);
             return;
         }
     }

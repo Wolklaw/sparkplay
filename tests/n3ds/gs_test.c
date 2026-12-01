@@ -37,6 +37,8 @@ void n3ds_log(n3ds *s, const char *fmt, ...) {
 }
 
 void workers_free(n3ds_workers *w) { (void)w; }
+void workers_run(n3ds_workers *w, void (*fn)(void *ctx, int part, int parts), void *ctx) { (void)w, fn(ctx, 0, 1); }
+n3ds_workers *pica_workers(n3ds_pica *p) { (void)p; return NULL; }
 void pica_flush(n3ds *s) { (void)s; }
 
 static float tri[16][3][2];   /* x and the colour's red of each corner */
@@ -99,6 +101,9 @@ static void setup(n3ds *s) {
 
 static void draw_indexed(n3ds *s, const u8 *idx, u32 n) {
     memcpy(ram + 0x1000, idx, n);
+    /* the code and descriptors were poked straight into memory, not written through registers */
+    pica_shader_decode_all(&s->pica->vs);
+    pica_shader_decode_all(&s->pica->gs);
     reg(s, R_INDEX_CFG, 0x1000);
     reg(s, R_NUM_VERTS, n);
     ntri = 0;

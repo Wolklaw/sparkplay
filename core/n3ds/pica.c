@@ -62,18 +62,33 @@ static void unpack_f24x4(const u32 w[3], float out[4]) {
     out[3] = pica_f24(w[0] >> 8);
 }
 
-int pica_init(n3ds *s) {
-    s->pica = calloc(1, sizeof *s->pica);
-    return s->pica ? 0 : -1;
+void pica_free(n3ds *s) {
+    n3ds_pica *p = s->pica;
+    if (p) {
+        workers_free(p->workers);
+        free(p->batch);
+        free(p->vstamp), free(p->vslot), free(p->vorder), free(p->vuniq), free(p->vshaded), free(p->vbad);
+    }
+    free(p);
+    s->pica = NULL;
 }
 
-void pica_free(n3ds *s) {
-    if (s->pica) {
-        workers_free(s->pica->workers);
-        free(s->pica->batch);
+int pica_init(n3ds *s) {
+    n3ds_pica *p = s->pica = calloc(1, sizeof *s->pica);
+    if (!p) return -1;
+    p->vstamp = calloc(0x10000, sizeof *p->vstamp);
+    p->vslot = malloc(0x10000 * sizeof *p->vslot);
+    p->vorder = malloc(PICA_VCHUNK * sizeof *p->vorder);
+    p->vuniq = malloc(PICA_VCHUNK * sizeof *p->vuniq);
+    p->vshaded = malloc(PICA_VCHUNK * sizeof *p->vshaded);
+    p->vbad = malloc(PICA_VCHUNK);
+    if (!p->vstamp || !p->vslot || !p->vorder || !p->vuniq || !p->vshaded || !p->vbad) {
+        pica_free(s);
+        return -1;
     }
-    free(s->pica);
-    s->pica = NULL;
+    pica_shader_decode_all(&p->vs);
+    pica_shader_decode_all(&p->gs);
+    return 0;
 }
 
 /* ───────────── shader uploads ───────────── */
@@ -97,11 +112,15 @@ static void shader_write(n3ds_pica *p, pica_shader *sh, u32 r, u32 v) {
     } else if (r == SH_CODE_INDEX) {
         sh->cidx = v & 0xFFF;
     } else if (r >= SH_CODE_DATA && r < SH_CODE_DATA + 8) {
-        sh->code[sh->cidx++ & 4095] = v;
+        u32 pc = sh->cidx++ & 4095;
+        sh->code[pc] = v;
+        pica_shader_decode(sh, pc);
     } else if (r == SH_DESC_INDEX) {
         sh->didx = v & 0x7F;
     } else if (r >= SH_DESC_DATA && r < SH_DESC_DATA + 8) {
-        sh->desc[sh->didx++ & 127] = v;
+        u32 i = sh->didx++ & 127;
+        sh->desc[i] = v;
+        pica_shader_decode_desc(sh, i);
     }
     (void)p;
 }
@@ -325,7 +344,61 @@ static int load_vertex(n3ds *s, u32 idx, float attrs[16][4]) {
     return 0;
 }
 
-#define CACHE 256
+/* Variable-size geometry primitives read their counts from the index list as they go,
+ * so those draws run one vertex after another */
+static void draw_variable(n3ds *s, const u8 *ib, int wide, u32 count) {
+    n3ds_pica *p = s->pica;
+    for (u32 i = 0; i < count; i++) {
+        u32 idx = wide ? (u32)ib[i * 2] | (u32)ib[i * 2 + 1] << 8 : ib[i];
+        if (!p->gs_size) {
+            if (idx) gs_begin_variable(p, idx);
+            continue;
+        }
+        float attrs[16][4];
+        if (load_vertex(s, idx, attrs)) {
+            n3ds_log(s, "gpu: vertex %u outside memory", idx);
+            return;
+        }
+        process(s, attrs);
+    }
+}
+
+typedef struct {
+    n3ds *s;
+    u32 n;
+    int geo;
+} shade_job;
+
+/* Loads and shades slots [n * part / parts, n * (part + 1) / parts) */
+static void shade_part(void *ctx, int part, int parts) {
+    const shade_job *j = ctx;
+    n3ds_pica *p = j->s->pica;
+    const u32 *r = p->regs;
+    u32 lo = (u32)((u64)j->n * (u32)part / (u32)parts), hi = (u32)((u64)j->n * (u32)(part + 1) / (u32)parts);
+    if (lo >= hi) return;
+    u32 inputs = (r[R_VSH_INPUT_CFG] & 0xF) + 1, mask = r[R_VSH_OUTMASK];
+    u64 perm = (u64)r[R_VSH_PERM_LO] | (u64)r[R_VSH_PERM_HI] << 32;
+    pica_shstate st;
+    pica_vs_setup(p, &st);
+    for (u32 k = lo; k < hi; k++) {
+        float attrs[16][4];
+        p->vbad[k] = load_vertex(j->s, p->vuniq[k], attrs) != 0;
+        if (p->vbad[k]) continue;
+        memset(st.reg, 0, 16 * sizeof st.reg[0]);
+        for (u32 i = 0; i < inputs; i++) memcpy(&st.reg[perm >> (i * 4) & 0xF], attrs[i], 16);
+        pica_vs_exec(p, &st);
+        float (*out)[4] = (float (*)[4])&st.reg[PSH_OUT];
+        if (j->geo) memcpy(p->vshaded[k].out, out, sizeof p->vshaded[k].out);
+        else map_outputs(p, out, mask, &p->vshaded[k].v);
+    }
+}
+
+/* Below this many different vertices in a chunk, waking the helpers costs more than it saves */
+#define THREAD_MIN_VERTS 128
+
+/* Every vertex is shaded once per chunk, however often the index list repeats it (the
+ * shader only sees the vertex's attributes, so a repeat gives the same result), all of
+ * them before primitive assembly, which then takes them in the list's order */
 static void draw_vertices(n3ds *s, int indexed) {
     n3ds_pica *p = s->pica;
     const u32 *r = p->regs;
@@ -341,32 +414,44 @@ static void draw_vertices(n3ds *s, int indexed) {
         }
     }
     p->draws++;
-    static u32 tag[CACHE];
-    static pica_vertex cache[CACHE];
-    static u8 valid[CACHE];
-    memset(valid, 0, sizeof valid);
-    int variable = indexed && gs_variable(p);
-    for (u32 i = 0; i < count; i++) {
-        u32 idx = first + i;
-        if (indexed) idx = wide ? (u32)ib[i * 2] | (u32)ib[i * 2 + 1] << 8 : ib[i];
-        if (variable && !p->gs_size) {
-            if (idx) gs_begin_variable(p, idx);
-            continue;
+    if (indexed && gs_variable(p)) {
+        draw_variable(s, ib, wide, count);
+        return;
+    }
+    shade_job job = {s, 0, geo_on(p)};
+    for (u32 base = 0; base < count; base += PICA_VCHUNK) {
+        u32 n = count - base < PICA_VCHUNK ? count - base : PICA_VCHUNK, nu = 0;
+        if (!++p->vgen) {
+            memset(p->vstamp, 0, 0x10000 * sizeof *p->vstamp);
+            p->vgen = 1;
         }
-        u32 slot = idx % CACHE;
-        if (indexed && valid[slot] && tag[slot] == idx) {
-            pica_vertex_out(s, &cache[slot]);
-            continue;
+        for (u32 i = 0; i < n; i++) {
+            if (!indexed) {
+                p->vuniq[nu] = first + base + i;
+                p->vorder[i] = nu++;
+                continue;
+            }
+            u32 k = base + i, idx = wide ? (u32)ib[k * 2] | (u32)ib[k * 2 + 1] << 8 : ib[k];
+            if (p->vstamp[idx] != p->vgen) {
+                p->vstamp[idx] = p->vgen;
+                p->vslot[idx] = (u16)nu;
+                p->vuniq[nu++] = idx;
+            }
+            p->vorder[i] = p->vslot[idx];
         }
-        float attrs[16][4];
-        if (load_vertex(s, idx, attrs)) {
-            n3ds_log(s, "gpu: vertex %u outside memory", idx);
-            return;
+        job.n = nu;
+        n3ds_workers *w = nu >= THREAD_MIN_VERTS ? pica_workers(p) : NULL;
+        if (w) workers_run(w, shade_part, &job);
+        else shade_part(&job, 0, 1);
+        for (u32 i = 0; i < n; i++) {
+            u32 k = p->vorder[i];
+            if (p->vbad[k]) {
+                n3ds_log(s, "gpu: vertex %u outside memory", p->vuniq[k]);
+                return;
+            }
+            if (job.geo) gs_feed(s, p->vshaded[k].out);
+            else pica_vertex_out(s, &p->vshaded[k].v);
         }
-        pica_vertex v;
-        int have;
-        shade(s, attrs, &v, &have);
-        if (indexed && have) cache[slot] = v, tag[slot] = idx, valid[slot] = 1;
     }
 }
 
