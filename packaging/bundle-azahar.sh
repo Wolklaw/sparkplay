@@ -31,6 +31,12 @@ if [[ "${1:-}" != "--bundle" ]]; then
     mkdir -p "$TP"
     [[ -d "$SRC" ]] || git clone --depth 1 --branch "$TAG" --recurse-submodules \
         --shallow-submodules https://github.com/azahar-emu/azahar "$SRC"
+    # Spark Play's fixes to Azahar, applied once (a patch that reverses cleanly is already in).
+    for p in "$HERE"/packaging/azahar-patches/*.patch; do
+        [[ -e "$p" ]] || continue
+        if git -C "$SRC" apply --reverse --check "$p" 2>/dev/null; then continue; fi
+        git -C "$SRC" apply "$p"
+    done
     # Web services (telemetry, public lobby), the update checker and Discord are left out;
     # FFmpeg is only for video dumping and this release wants exactly FFmpeg 7.
     cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_WEB_SERVICE=OFF \

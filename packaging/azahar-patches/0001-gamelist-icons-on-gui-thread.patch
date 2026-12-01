@@ -1,0 +1,55 @@
+diff --git a/src/citra_qt/game_list.cpp b/src/citra_qt/game_list.cpp
+index fc2554d..7e1c906 100644
+--- a/src/citra_qt/game_list.cpp
++++ b/src/citra_qt/game_list.cpp
+@@ -485,6 +485,11 @@ void GameList::ClearFilter() {
+ }
+ 
+ void GameList::AddDirEntry(GameListDir* entry_items) {
++    const QString icon_name = entry_items->data(GameListDir::IconNameRole).toString();
++    if (!icon_name.isEmpty()) {
++        const int icon_size = IconSizes.at(UISettings::values.game_list_icon_size.GetValue());
++        entry_items->setData(QIcon::fromTheme(icon_name).pixmap(icon_size), Qt::DecorationRole);
++    }
+     item_model->invisibleRootItem()->appendRow(entry_items);
+     tree_view->setExpanded(
+         entry_items->index(),
+diff --git a/src/citra_qt/game_list_p.h b/src/citra_qt/game_list_p.h
+index 7a2759d..3d8fc1d 100644
+--- a/src/citra_qt/game_list_p.h
++++ b/src/citra_qt/game_list_p.h
+@@ -397,6 +397,7 @@ public:
+ class GameListDir : public GameListItem {
+ public:
+     static constexpr int GameDirRole = Qt::UserRole + 2;
++    static constexpr int IconNameRole = Qt::UserRole + 3;
+ 
+     explicit GameListDir(UISettings::GameDir& directory,
+                          GameListItemType dir_type = GameListItemType::CustomDir)
+@@ -406,21 +407,21 @@ public:
+         UISettings::GameDir* game_dir = &directory;
+         setData(QVariant(UISettings::values.game_dirs.indexOf(directory)), GameDirRole);
+ 
+-        const int icon_size = IconSizes.at(UISettings::values.game_list_icon_size.GetValue());
++        // The icon is only named here: this runs on the game list worker thread, and loading a
++        // theme icon off the GUI thread crashes Qt's icon loader. GameList::AddDirEntry loads it.
+         switch (dir_type) {
+         case GameListItemType::InstalledDir:
+-            setData(QIcon::fromTheme(QStringLiteral("sd_card")).pixmap(icon_size),
+-                    Qt::DecorationRole);
++            setData(QStringLiteral("sd_card"), IconNameRole);
+             setData(QObject::tr("Installed Titles"), Qt::DisplayRole);
+             break;
+         case GameListItemType::SystemDir:
+-            setData(QIcon::fromTheme(QStringLiteral("chip")).pixmap(icon_size), Qt::DecorationRole);
++            setData(QStringLiteral("chip"), IconNameRole);
+             setData(QObject::tr("System Titles"), Qt::DisplayRole);
+             break;
+         case GameListItemType::CustomDir: {
+             QString icon_name = QFileInfo::exists(game_dir->path) ? QStringLiteral("folder")
+                                                                   : QStringLiteral("bad_folder");
+-            setData(QIcon::fromTheme(icon_name).pixmap(icon_size), Qt::DecorationRole);
++            setData(icon_name, IconNameRole);
+             setData(game_dir->path, Qt::DisplayRole);
+             break;
+         }

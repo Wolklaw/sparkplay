@@ -25,6 +25,8 @@ DEFAULT_USERNAME = "AZAHAR"
 # The console's settings save, inside its system memory.
 CFG_GLOB = os.path.join("nand", "data", "*", "sysdata", "00010017", "00000000", "config")
 USERNAME_BLOCK = 0x000A0000
+# Signals that mean Azahar crashed rather than being closed.
+CRASH_SIGNALS = {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE}
 
 
 def is_3ds_path(path: str) -> bool:
@@ -266,8 +268,14 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL))
     code = 0
-    for p in procs:
+    crashed = False
+    for p, slot in zip(procs, slots):
         rc = p.wait()
+        if -rc in CRASH_SIGNALS:
+            # Killed by a crash, not closed: say so, or the library reports nothing at all.
+            print(f"spark-play: Azahar crashed ({signal.Signals(-rc).name}); its log is in "
+                  f"{os.path.join(user_dir(slot), 'log')}", file=sys.stderr)
+            code, crashed = code or 3, True
         code = code or (rc if rc > 0 else 0)
     if room and room.poll() is None:
         try:
@@ -279,7 +287,7 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
             room.wait(3)
         except subprocess.TimeoutExpired:
             room.kill()
-    if code:
+    if code and not crashed:
         print(f"spark-play: Azahar exited with code {code}", file=sys.stderr)
     return code
 
