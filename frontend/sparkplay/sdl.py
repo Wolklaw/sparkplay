@@ -133,6 +133,7 @@ def _bind(L):
     f("SDL_OpenGamepad", P, C.c_uint32)
     f("SDL_CloseGamepad", None, P)
     f("SDL_GetGamepadName", C.c_char_p, P)
+    f("SDL_HasGamepad", C.c_bool)
     f("SDL_OpenAudioDeviceStream", P, C.c_uint32, C.POINTER(AudioSpec), P, P)
     f("SDL_ResumeAudioStreamDevice", C.c_bool, P)
     f("SDL_PutAudioStreamData", C.c_bool, P, P, C.c_int)

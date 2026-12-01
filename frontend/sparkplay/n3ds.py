@@ -123,14 +123,142 @@ def ini_set(path: str, section: str, values: dict) -> None:
     paths.write_atomic(path, ("\n".join(lines) + "\n").encode("utf-8"))
 
 
-def prepare_console(slot: int, room: bool = False) -> str:
-    """Make sure the console folder exists, runs as a New 3DS, and (for a room) points its
-    Direct Connect at the local room and has a name nobody else in the room has."""
+def ini_read(path: str, section: str) -> dict:
+    """The keys of one section, values as written (quotes kept)."""
+    out, inside = {}, False
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh.read().splitlines():
+                if line.startswith("["):
+                    inside = line.strip() == f"[{section}]"
+                elif inside and "=" in line:
+                    key, val = line.split("=", 1)
+                    out[key] = val
+    except FileNotFoundError:
+        pass
+    return out
+
+
+# ── Spark Play's defaults for a console ──
+# Applied once per console (the marker file records it), so whatever is changed in Azahar's own
+# settings afterwards stays.
+DEFAULTS_VERSION = 1
+DEFAULTS_MARK = "spark-play-defaults"
+RENDERER_DEFAULTS = {
+    "graphics_api": "2",                   # Vulkan
+    "async_shader_compilation": "true",    # no pause the first time an effect is drawn
+    "resolution_factor": "3",              # 1200x720 top screen instead of 400x240
+}
+PAD_PROFILE = "Controller"
+# SDL2 game controller numbering (Azahar uses SDL2).
+_SDL_NAMES = {0: "A", 1: "B", 2: "X", 3: "Y", 4: "Back", 5: "Guide", 6: "Start", 9: "LB",
+              10: "RB", 11: "D-Pad Up", 12: "D-Pad Down", 13: "D-Pad Left", 14: "D-Pad Right"}
+
+
+def _pad_param(**kv) -> str:
+    # maptype all: whichever controller is plugged in, no need to bind a particular one
+    kv.update(engine="sdl", api="controller", guid="0", port="0", maptype="all")
+    return '"' + ",".join(f"{k}:{v}" for k, v in sorted(kv.items())) + '"'
+
+
+def _params(val: str) -> dict:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] == '"':
+        val = val[1:-1]
+    return dict(p.split(":", 1) for p in val.split(",") if ":" in p)
+
+
+def pad_profile(nintendo: bool) -> dict:
+    """Azahar's bindings for a controller, laid out like Spark Play's GB/GBA pad: with nintendo,
+    buttons go by position (right = A, bottom = B, top = X, left = Y); without, by the label
+    printed on an Xbox-style pad."""
+    face = {"a": 1, "b": 0, "x": 3, "y": 2} if nintendo else {"a": 0, "b": 1, "x": 2, "y": 3}
+    buttons = dict(face, up=11, down=12, left=13, right=14, l=9, r=10, start=6, select=4,
+                   home=5)
+    out = {f"button_{k}": _pad_param(button=v, name=_SDL_NAMES[v]) for k, v in buttons.items()}
+    out["button_zl"] = _pad_param(axis=4, direction="+", threshold="0.500000", name="LT")
+    out["button_zr"] = _pad_param(axis=5, direction="+", threshold="0.500000", name="RT")
+    out["circle_pad"] = _pad_param(axis_x=0, axis_y=1, deadzone="0.100000")
+    out["c_stick"] = _pad_param(axis_x=2, axis_y=3, deadzone="0.100000")
+    return out
+
+
+def gamepad_connected() -> bool:
+    try:
+        from . import sdl
+        S = sdl.lib()
+        if not S.SDL_Init(sdl.INIT_GAMEPAD):
+            return False
+        try:
+            return bool(S.SDL_HasGamepad())
+        finally:
+            S.SDL_Quit()
+    except (OSError, AttributeError):
+        return False
+
+
+def apply_defaults(cfg_dir: str) -> bool:
+    """First run of a console under Spark Play: Vulkan, async shaders, 3x resolution (each
+    only if still at Azahar's default), and a second input profile for a controller next to
+    the keyboard one."""
+    mark = os.path.join(cfg_dir, DEFAULTS_MARK)
+    try:
+        with open(mark, encoding="utf-8") as fh:
+            if int(fh.read().strip() or 0) >= DEFAULTS_VERSION:
+                return False
+    except (OSError, ValueError):
+        pass
+    ini = os.path.join(cfg_dir, "qt-config.ini")
+    current = ini_read(ini, "Renderer")
+    vals = {}
+    for key, val in RENDERER_DEFAULTS.items():
+        if current.get(key + "\\default", "true") == "true":
+            vals[key + "\\default"] = "false"
+            vals[key] = val
+    if vals:
+        ini_set(ini, "Renderer", vals)
+    controls = ini_read(ini, "Controls")
+    if controls.get("profiles\\size", "1") == "1":
+        new = {"profiles\\size": "2", "profiles\\2\\name": PAD_PROFILE,
+               "profiles\\2\\input_maptype": "0"}
+        if controls.get("profiles\\1\\name", "Default") == "Default":
+            new.update({"profiles\\1\\name\\default": "false", "profiles\\1\\name": "Keyboard"})
+        new.update({f"profiles\\2\\{k}": v for k, v in pad_profile(True).items()})
+        ini_set(ini, "Controls", new)
+    paths.write_atomic(mark, f"{DEFAULTS_VERSION}\n".encode())
+    return True
+
+
+def pick_profile(cfg_dir: str, pad: bool, nintendo: bool) -> None:
+    """Use the controller profile when a controller is plugged in, the keyboard one otherwise,
+    and keep the controller profile's layout in step with the Nintendo-layout setting. Hands
+    off once the profiles have been changed in Azahar (added, renamed, or rebound)."""
+    ini = os.path.join(cfg_dir, "qt-config.ini")
+    controls = ini_read(ini, "Controls")
+    if controls.get("profiles\\size") != "2" or \
+            controls.get("profiles\\2\\name") != PAD_PROFILE:
+        return
+    have = {k: _params(controls.get(f"profiles\\2\\{k}", "")) for k in pad_profile(True)}
+    vals = {"profile\\default": "false", "profile": "1" if pad else "0"}
+    want = pad_profile(nintendo)
+    if have != {k: _params(v) for k, v in want.items()} and \
+            have == {k: _params(v) for k, v in pad_profile(not nintendo).items()}:
+        vals.update({f"profiles\\2\\{k}": v for k, v in want.items()})
+    ini_set(ini, "Controls", vals)
+
+
+def prepare_console(slot: int, room: bool = False, pad: Optional[bool] = None,
+                    nintendo: bool = True) -> str:
+    """Make sure the console folder exists, runs as a New 3DS, has Spark Play's defaults,
+    uses the controller when one is plugged in, and (for a room) points its Direct Connect at
+    the local room and has a name nobody else in the room has."""
     user = user_dir(slot)
     cfg_dir = os.path.join(user, "config")
     os.makedirs(cfg_dir, exist_ok=True)
     ini = os.path.join(cfg_dir, "qt-config.ini")
     ini_set(ini, "System", {"is_new_3ds\\default": "false", "is_new_3ds": "true"})
+    apply_defaults(cfg_dir)
+    pick_profile(cfg_dir, gamepad_connected() if pad is None else pad, nintendo)
     if room:
         ini_set(ini, "UI", {"Multiplayer\\ip\\default": "false", "Multiplayer\\ip": "127.0.0.1",
                             "Multiplayer\\port\\default": "false",
@@ -262,8 +390,10 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
+    pad = gamepad_connected()
+    nintendo = bool(paths.load_settings().get("nintendo_buttons", True))
     for rom, slot in zip(roms, slots):
-        cwd = prepare_console(slot, room=together)
+        cwd = prepare_console(slot, room=together, pad=pad, nintendo=nintendo)
         procs.append(subprocess.Popen([exe, os.path.abspath(rom)], cwd=cwd, env=env,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL))
