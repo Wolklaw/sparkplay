@@ -203,6 +203,14 @@ static int get_texture(n3ds *s, int u, texunit *t, u32 face) {
 
 /* Wraps texel coordinate i into [0, n); -1 means use the border colour */
 static int wrap(int i, int n, u32 mode) {
+    if ((u32)i < (u32)n) return i;                           /* inside: every mode agrees */
+    if (!(n & (n - 1))) {                                    /* sizes are powers of two */
+        if (mode == 2) return i & (n - 1);
+        if (mode == 3) {
+            int q = i & (2 * n - 1);
+            return q < n ? q : 2 * n - 1 - q;
+        }
+    }
     switch (mode) {
     case 1: return i < 0 || i >= n ? -1 : i;                 /* clamp to border */
     case 2: return ((i % n) + n) % n;                        /* repeat */
@@ -308,51 +316,89 @@ static int combine(u32 op, int a, int b, int c) {
     return a;
 }
 
-static void combiners(n3ds_pica *p, const sources *src, u8 out[4]) {
+/* The combiner set-up, read from the registers once per triangle */
+typedef struct {
+    u8 rsel[3], rop[3], asel[3], aop[3];
+    u8 op, afn, sc, asc, pass, upd_rgb, upd_a;
+    u8 konst[4];
+} stage_cfg;
+
+typedef struct {
+    stage_cfg st[6];
+    int n;                        /* stages after the last one that changes the colour pass it on */
+    u8 buf[4];
+} comb_cfg;
+
+/* Selects "the previous stage's result" (pick() falls back to it for unused numbers) */
+static int is_prev(u32 sel) { return sel == 15 || (sel >= 7 && sel <= 12); }
+
+static void combiner_setup(const n3ds_pica *p, comb_cfg *c) {
     const u32 *r = p->regs;
-    u8 prev[4] = {0, 0, 0, 0}, buf[4], next[4];
-    u32 bc = r[0x0FD];
-    buf[0] = (u8)bc, buf[1] = (u8)(bc >> 8), buf[2] = (u8)(bc >> 16), buf[3] = (u8)(bc >> 24);
-    memcpy(next, buf, 4);
-    u32 upd = r[0x0E0];
+    u32 bc = r[0x0FD], upd = r[0x0E0];
+    c->buf[0] = (u8)bc, c->buf[1] = (u8)(bc >> 8), c->buf[2] = (u8)(bc >> 16), c->buf[3] = (u8)(bc >> 24);
+    c->n = 0;
     for (int i = 0; i < 6; i++) {
-        const u32 *st = &r[stage_reg[i]];
-        u32 srcs = st[0], ops = st[1], fn = st[2], kc = st[3], scale = st[4];
-        u8 konst[4] = {(u8)kc, (u8)(kc >> 8), (u8)(kc >> 16), (u8)(kc >> 24)};
-        u8 res[4];
-        u8 rgb[3][3], al[3];
+        const u32 *reg = &r[stage_reg[i]];
+        u32 srcs = reg[0], ops = reg[1], fn = reg[2], kc = reg[3], scale = reg[4];
+        stage_cfg *st = &c->st[i];
         for (int k = 0; k < 3; k++) {
-            rgb_operand(ops >> (k * 4) & 0xF, pick(src, srcs >> (k * 4) & 0xF, prev, buf, konst), rgb[k]);
-            al[k] = alpha_operand(ops >> (12 + k * 4) & 7,
-                                  pick(src, srcs >> (16 + k * 4) & 0xF, prev, buf, konst));
+            st->rsel[k] = srcs >> (k * 4) & 0xF;
+            st->asel[k] = srcs >> (16 + k * 4) & 0xF;
+            st->rop[k] = ops >> (k * 4) & 0xF;
+            st->aop[k] = ops >> (12 + k * 4) & 7;
         }
-        u32 op = fn & 0xF, sc = 1u << (scale & 3);
-        if (op == 6 || op == 7) {   /* DOT3_RGB, DOT3_RGBA */
-            int d = 0;
-            for (int k = 0; k < 3; k++) d += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
-            d = clampi(d / 255, 0, 255);
-            res[0] = res[1] = res[2] = (u8)clampi(d * (int)sc, 0, 255);
-            if (op == 7) res[3] = (u8)d;
+        st->op = fn & 0xF, st->afn = fn >> 16 & 0xF;
+        st->sc = (u8)(1u << (scale & 3)), st->asc = (u8)(1u << (scale >> 16 & 3));
+        st->konst[0] = (u8)kc, st->konst[1] = (u8)(kc >> 8), st->konst[2] = (u8)(kc >> 16), st->konst[3] = (u8)(kc >> 24);
+        st->upd_rgb = i < 4 && upd >> (8 + i) & 1;
+        st->upd_a = i < 4 && upd >> (12 + i) & 1;
+        st->pass = st->op == 0 && st->afn == 0 && st->rop[0] == 0 && st->aop[0] == 0 &&
+                   is_prev(st->rsel[0]) && is_prev(st->asel[0]) && st->sc == 1 && st->asc == 1;
+        if (!st->pass) c->n = i + 1;
+    }
+}
+
+static void combiners(const comb_cfg *c, const sources *src, u8 out[4]) {
+    u8 prev[4] = {0, 0, 0, 0}, buf[4], next[4];
+    memcpy(buf, c->buf, 4);
+    memcpy(next, buf, 4);
+    for (int i = 0; i < c->n; i++) {
+        const stage_cfg *st = &c->st[i];
+        u8 res[4];
+        if (st->pass) {
+            memcpy(res, prev, 4);
         } else {
-            for (int k = 0; k < 3; k++)
-                res[k] = (u8)clampi(clampi(combine(op, rgb[0][k], rgb[1][k], rgb[2][k]), 0, 255) * (int)sc, 0, 255);
-        }
-        u32 aop = fn >> 16 & 0xF, asc = 1u << (scale >> 16 & 3);
-        if (op != 7) {
-            if (aop == 6 || aop == 7) {
+            u8 rgb[3][3], al[3];
+            for (int k = 0; k < 3; k++) {
+                rgb_operand(st->rop[k], pick(src, st->rsel[k], prev, buf, st->konst), rgb[k]);
+                al[k] = alpha_operand(st->aop[k], pick(src, st->asel[k], prev, buf, st->konst));
+            }
+            u32 op = st->op;
+            int sc = st->sc;
+            if (op == 6 || op == 7) {   /* DOT3_RGB, DOT3_RGBA */
                 int d = 0;
                 for (int k = 0; k < 3; k++) d += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
-                res[3] = (u8)clampi(d / 255, 0, 255);
+                d = clampi(d / 255, 0, 255);
+                res[0] = res[1] = res[2] = (u8)clampi(d * sc, 0, 255);
+                if (op == 7) res[3] = (u8)d;
             } else {
-                res[3] = (u8)clampi(clampi(combine(aop, al[0], al[1], al[2]), 0, 255) * (int)asc, 0, 255);
+                for (int k = 0; k < 3; k++)
+                    res[k] = (u8)clampi(clampi(combine(op, rgb[0][k], rgb[1][k], rgb[2][k]), 0, 255) * sc, 0, 255);
+            }
+            if (op != 7) {
+                if (st->afn == 6 || st->afn == 7) {
+                    int d = 0;
+                    for (int k = 0; k < 3; k++) d += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
+                    res[3] = (u8)clampi(d / 255, 0, 255);
+                } else {
+                    res[3] = (u8)clampi(clampi(combine(st->afn, al[0], al[1], al[2]), 0, 255) * st->asc, 0, 255);
+                }
             }
         }
         /* the buffer a stage reads was written two stages earlier */
         memcpy(buf, next, 4);
-        if (i < 4) {
-            if (upd >> (8 + i) & 1) memcpy(next, res, 3);
-            if (upd >> (12 + i) & 1) next[3] = res[3];
-        }
+        if (st->upd_rgb) memcpy(next, res, 3);
+        if (st->upd_a) next[3] = res[3];
         memcpy(prev, res, 4);
     }
     memcpy(out, prev, 4);
@@ -567,6 +613,8 @@ static void raster(n3ds *s, const target *t, const wv *v0, const wv *v1, const w
     int have[3] = {0, 0, 0};
     for (int u = 0; u < 3; u++)
         if (texcfg >> u & 1) have[u] = get_texture(s, u, &tex[u], 0);
+    comb_cfg comb;
+    combiner_setup(p, &comb);
     int wbuf = !(r[0x06D] & 1);
     float dscale = pica_f24(r[0x04D]), doff = pica_f24(r[0x04E]);
     float inv_area = 1.0f / (float)area;
@@ -612,7 +660,7 @@ static void raster(n3ds *s, const target *t, const wv *v0, const wv *v1, const w
                 sample(&tex[u], tu, tv, src.tex[u]);
             }
             u8 col[4];
-            combiners(p, &src, col);
+            combiners(&comb, &src, col);
             fragment(p, t, (u32)px, (u32)py, depth, col);
         }
     }
