@@ -482,7 +482,7 @@ static const u8 *pick(const sources *src, u32 sel, const u8 *prev, const u8 *buf
     return prev;
 }
 
-static void rgb_operand(u32 op, const u8 *c, u8 o[3]) {
+static void rgb_operand(u32 op, const u8 *c, int o[3]) {
     switch (op) {
     case 0: o[0] = c[0], o[1] = c[1], o[2] = c[2]; return;
     case 1: o[0] = 255 - c[0], o[1] = 255 - c[1], o[2] = 255 - c[2]; return;
@@ -526,6 +526,24 @@ static int combine(u32 op, int a, int b, int c) {
     return a;
 }
 
+static inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+/* combine() on three channels at once, clamped, scaled and clamped again */
+static void combine3(u32 op, const int a[3], const int b[3], const int c[3], int sc, int o[3]) {
+    int v[3];
+    switch (op) {
+    case 1: for (int k = 0; k < 3; k++) v[k] = a[k] * b[k] / 255; break;
+    case 2: for (int k = 0; k < 3; k++) v[k] = a[k] + b[k]; break;
+    case 3: for (int k = 0; k < 3; k++) v[k] = a[k] + b[k] - 128; break;
+    case 4: for (int k = 0; k < 3; k++) v[k] = (a[k] * c[k] + b[k] * (255 - c[k])) / 255; break;
+    case 5: for (int k = 0; k < 3; k++) v[k] = a[k] - b[k]; break;
+    case 8: for (int k = 0; k < 3; k++) v[k] = a[k] * b[k] / 255 + c[k]; break;
+    case 9: for (int k = 0; k < 3; k++) v[k] = (a[k] + b[k] > 255 ? 255 : a[k] + b[k]) * c[k] / 255; break;
+    default: for (int k = 0; k < 3; k++) v[k] = a[k]; break;
+    }
+    for (int k = 0; k < 3; k++) o[k] = clamp8(clamp8(v[k]) * sc);
+}
+
 /* The combiner set-up, read from the registers once per triangle */
 typedef struct {
     u8 rsel[3], rop[3], asel[3], aop[3];
@@ -537,10 +555,20 @@ typedef struct {
     stage_cfg st[6];
     int n;                        /* stages after the last one that changes the colour pass it on */
     u8 buf[4];
+    u32 uses;                     /* bit n: some stage reads source n (0 primary ... 6 texture 3) */
 } comb_cfg;
 
 /* Selects "the previous stage's result" (pick() falls back to it for unused numbers) */
 static int is_prev(u32 sel) { return sel == 15 || (sel >= 7 && sel <= 12); }
+
+/* How many of a combine function's three operands it reads (combine() and the dot products) */
+static int operands(u32 fn) {
+    switch (fn) {
+    case 1: case 2: case 3: case 5: case 6: case 7: return 2;
+    case 4: case 8: case 9: return 3;
+    }
+    return 1;
+}
 
 static void combiner_setup(const n3ds_pica *p, comb_cfg *c) {
     const u32 *r = p->regs;
@@ -566,52 +594,63 @@ static void combiner_setup(const n3ds_pica *p, comb_cfg *c) {
                    is_prev(st->rsel[0]) && is_prev(st->asel[0]) && st->sc == 1 && st->asc == 1;
         if (!st->pass) c->n = i + 1;
     }
+    c->uses = 0;
+    for (int i = 0; i < c->n; i++) {
+        const stage_cfg *st = &c->st[i];
+        if (st->pass) continue;
+        /* the dot products read RGB operands, also when they make the alpha */
+        int nr = operands(st->op), na = st->op == 7 ? 0 : operands(st->afn);
+        if ((st->afn == 6 || st->afn == 7) && st->op != 7 && nr < 2) nr = 2;
+        for (int k = 0; k < nr; k++) c->uses |= 1u << st->rsel[k];
+        if (st->afn != 6 && st->afn != 7)
+            for (int k = 0; k < na; k++) c->uses |= 1u << st->asel[k];
+    }
+}
+
+/* Colours move between stages as whole words, so no wide load ever reads bytes that
+ * were just stored one at a time */
+typedef union { u32 w; u8 b[4]; } rgba;
+
+static inline u32 pack(int r, int g, int b, int a) {
+    return (u32)r | (u32)g << 8 | (u32)b << 16 | (u32)a << 24;
 }
 
 static void combiners(const comb_cfg *c, const sources *src, u8 out[4]) {
-    u8 prev[4] = {0, 0, 0, 0}, buf[4], next[4];
-    memcpy(buf, c->buf, 4);
-    memcpy(next, buf, 4);
+    rgba prev, buf, next;
+    prev.w = 0;
+    memcpy(&buf.w, c->buf, 4);
+    next.w = buf.w;
     for (int i = 0; i < c->n; i++) {
         const stage_cfg *st = &c->st[i];
-        u8 res[4];
+        u32 res;
         if (st->pass) {
-            memcpy(res, prev, 4);
+            res = prev.w;
         } else {
-            u8 rgb[3][3], al[3];
+            int rgb[3][3], al[3], o[3], a;
             for (int k = 0; k < 3; k++) {
-                rgb_operand(st->rop[k], pick(src, st->rsel[k], prev, buf, st->konst), rgb[k]);
-                al[k] = alpha_operand(st->aop[k], pick(src, st->asel[k], prev, buf, st->konst));
+                rgb_operand(st->rop[k], pick(src, st->rsel[k], prev.b, buf.b, st->konst), rgb[k]);
+                al[k] = alpha_operand(st->aop[k], pick(src, st->asel[k], prev.b, buf.b, st->konst));
             }
             u32 op = st->op;
-            int sc = st->sc;
-            if (op == 6 || op == 7) {   /* DOT3_RGB, DOT3_RGBA */
-                int d = 0;
-                for (int k = 0; k < 3; k++) d += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
-                d = clampi(d / 255, 0, 255);
-                res[0] = res[1] = res[2] = (u8)clampi(d * sc, 0, 255);
-                if (op == 7) res[3] = (u8)d;
-            } else {
-                for (int k = 0; k < 3; k++)
-                    res[k] = (u8)clampi(clampi(combine(op, rgb[0][k], rgb[1][k], rgb[2][k]), 0, 255) * sc, 0, 255);
+            int sc = st->sc, dot = 0;
+            if (op == 6 || op == 7 || st->afn == 6 || st->afn == 7) {   /* DOT3_RGB, DOT3_RGBA */
+                for (int k = 0; k < 3; k++) dot += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
+                dot = clamp8(dot / 255);
             }
-            if (op != 7) {
-                if (st->afn == 6 || st->afn == 7) {
-                    int d = 0;
-                    for (int k = 0; k < 3; k++) d += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
-                    res[3] = (u8)clampi(d / 255, 0, 255);
-                } else {
-                    res[3] = (u8)clampi(clampi(combine(st->afn, al[0], al[1], al[2]), 0, 255) * st->asc, 0, 255);
-                }
-            }
+            if (op == 6 || op == 7) o[0] = o[1] = o[2] = clamp8(dot * sc);
+            else combine3(op, rgb[0], rgb[1], rgb[2], sc, o);
+            if (op == 7) a = dot;
+            else if (st->afn == 6 || st->afn == 7) a = dot;
+            else a = clamp8(clamp8(combine(st->afn, al[0], al[1], al[2])) * st->asc);
+            res = pack(o[0], o[1], o[2], a);
         }
         /* the buffer a stage reads was written two stages earlier */
-        memcpy(buf, next, 4);
-        if (st->upd_rgb) memcpy(next, res, 3);
-        if (st->upd_a) next[3] = res[3];
-        memcpy(prev, res, 4);
+        buf.w = next.w;
+        if (st->upd_rgb) next.w = (next.w & 0xFF000000u) | (res & 0xFFFFFFu);
+        if (st->upd_a) next.w = (next.w & 0xFFFFFFu) | (res & 0xFF000000u);
+        prev.w = res;
     }
-    memcpy(out, prev, 4);
+    memcpy(out, &prev.w, 4);
 }
 
 /* ───────────── fragment operations ───────────── */
@@ -699,13 +738,10 @@ typedef struct {
     u32 r[8], depth_write;
 } fb_regs;
 
-/* Writes one fragment through the tests to the target */
-static void fragment(const fb_regs *fb, const target *t, u32 x, u32 y, float depth, const u8 col[4]) {
+/* The stencil and depth tests, with their writes, for the pixel at offset off in the
+ * target's tiles. Returns 0 when the fragment is dropped. */
+static int depth_stencil(const fb_regs *fb, const target *t, u32 off, float depth) {
     const u32 *r = fb->r - 0x100;
-    u32 at = r[0x104];
-    if (at & 1 && !test(at >> 4, col[3], at >> 8 & 0xFF)) return;
-
-    u32 off = tile_off(x, t->h - 1 - y, t->w);
     u8 *dp = t->depth ? t->depth + off * t->dbpp : NULL;
     u32 dmax = t->dfmt == 0 ? 0xFFFF : 0xFFFFFF;
     u32 z = (u32)(clampf(depth, 0.0f, 1.0f) * (float)dmax);
@@ -722,7 +758,7 @@ static void fragment(const fb_regs *fb, const target *t, u32 x, u32 y, float dep
     if (stencil_on && !test(sc >> 4, (u32)(sref & smask), (u32)(sten & smask))) {
         u8 ns = stencil_op(sop, sten, sref);
         dp[3] = (u8)((sten & ~swmask) | (ns & swmask));
-        return;
+        return 0;
     }
     u32 dm = r[0x107];
     int zpass = 1;
@@ -731,11 +767,18 @@ static void fragment(const fb_regs *fb, const target *t, u32 x, u32 y, float dep
         u8 ns = stencil_op(zpass ? sop >> 8 : sop >> 4, sten, sref);
         dp[3] = (u8)((sten & ~swmask) | (ns & swmask));
     }
-    if (!zpass) return;
+    if (!zpass) return 0;
     if (dp && dm >> 12 & 1 && fb->depth_write & 2) {
         dp[0] = (u8)z, dp[1] = (u8)(z >> 8);
         if (t->dfmt != 0) dp[2] = (u8)(z >> 16);
     }
+    return 1;
+}
+
+/* Blending or the logic op, then the colour write mask */
+static void color_out(const fb_regs *fb, const target *t, u32 off, const u8 col[4]) {
+    const u32 *r = fb->r - 0x100;
+    u32 dm = r[0x107];
     if (!t->color || !(dm >> 8 & 0xF)) return;
     u8 *cp = t->color + off * t->cbpp;
     u8 dst[4], out[4];
@@ -755,6 +798,13 @@ static void fragment(const fb_regs *fb, const target *t, u32 x, u32 y, float dep
     for (int k = 0; k < 4; k++)
         if (!(dm >> (8 + k) & 1)) out[k] = dst[k];
     pica_encode_color(t->cfmt, cp, out);
+}
+
+/* Writes one fragment through the alpha test, stencil, depth and blending, in that order */
+static void fragment(const fb_regs *fb, const target *t, u32 off, float depth, const u8 col[4]) {
+    u32 at = fb->r[4];
+    if (at & 1 && !test(at >> 4, col[3], at >> 8 & 0xFF)) return;
+    if (depth_stencil(fb, t, off, depth)) color_out(fb, t, off, col);
 }
 
 /* ───────────── triangles ───────────── */
@@ -800,6 +850,8 @@ typedef struct {
     int fog, fog_flip;
     u8 fog_col[3];
     float fog_val[128], fog_diff[128];
+    int early_ds;                   /* depth and stencil can run before shading */
+    int color_on;                   /* the colour buffer gets written at all */
 } rstate;
 
 static int rstate_setup(n3ds *s, rstate *rs) {
@@ -809,23 +861,39 @@ static int rstate_setup(n3ds *s, rstate *rs) {
     memcpy(rs->fb.r, &r[0x100], sizeof rs->fb.r);
     rs->fb.depth_write = r[0x115];
     rs->texcfg = r[0x080];
-    for (int u = 0; u < 3; u++) rs->have[u] = rs->texcfg >> u & 1 ? get_texture(s, u, &rs->tex[u]) : 0;
+    combiner_setup(p, &rs->comb);
+    pica_light_setup(p, &rs->light);
+    /* Only what the combiners read gets computed: lighting when they use its colours,
+     * and a texture unit when they (or the lighting's bump or shadow input) sample it */
+    u32 uses = rs->comb.uses;
+    const pica_lighting *L = &rs->light;
+    if (L->on && uses & 6) {
+        if (L->bump_mode) uses |= 1u << (3 + L->bump_unit);
+        if (L->shadow_pri || L->shadow_sec || L->shadow_alpha) uses |= 1u << (3 + L->shadow_unit);
+    } else {
+        rs->light.on = 0;
+    }
+    for (int u = 0; u < 3; u++)
+        rs->have[u] = rs->texcfg >> u & 1 && uses >> (3 + u) & 1 ? get_texture(s, u, &rs->tex[u]) : 0;
     rs->need_lod = 0;
     for (int u = 0; u < 3; u++) rs->need_lod |= rs->have[u] && rs->tex[u].need_lod;
     pica_proctex_setup(p, &rs->proc);
+    if (!(uses >> 6 & 1)) rs->proc.on = 0;
     rs->need_lod |= pica_proctex_needs_lod(&rs->proc);
     rs->cull = r[0x040] & 3;
     rs->scm = r[0x065] & 3;
     rs->sx0 = (int)(r[0x066] & 0x3FF), rs->sy0 = (int)(r[0x066] >> 16 & 0x3FF);
     rs->sx1 = (int)(r[0x067] & 0x3FF), rs->sy1 = (int)(r[0x067] >> 16 & 0x3FF);
-    combiner_setup(p, &rs->comb);
     rs->wbuf = !(r[0x06D] & 1);
     rs->shadow_mode = (r[0x100] & 3) == 3;
     rs->pen_l = pica_f16(r[0x130]), rs->pen_h = pica_f16(r[0x130] >> 16);
     rs->shadow_persp = !(r[0x08B] & 1);
     rs->shadow_bias = (float)(r[0x08B] & 0xFFFFFE) / 16777216.0f;
     rs->dscale = pica_f24(r[0x04D]), rs->doff = pica_f24(r[0x04E]);
-    pica_light_setup(p, &rs->light);
+    /* With no alpha test (or one that always passes) the colour can't drop a fragment,
+     * so the depth and stencil tests may come first and spare the shading of hidden ones */
+    rs->early_ds = !rs->shadow_mode && (!(r[0x104] & 1) || (r[0x104] >> 4 & 7) == 1);
+    rs->color_on = rs->t.color && r[0x107] >> 8 & 0xF;
     /* fog: register 0x0E0 bits 0-2 = 5, colour in 0x0E1, and a 128-entry table indexed by
      * depth whose entries hold an 11-bit value (bits 13-23) and a signed 13-bit slope to
      * the next entry (bits 0-12), both with 11 fraction bits */
@@ -909,6 +977,7 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
     float inv_area = 1.0f / (float)area;
     const pica_lighting *light = &rs->light;
     int first_attr = light->on ? PV_QUAT : PV_COLOR;
+    int early_ds = rs->early_ds;
 
     /* For the level of detail: how the texture coordinate attributes (still divided by
      * w) and 1/w change from one pixel to the next, across and down */
@@ -930,13 +999,19 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
             py |= 7;   /* skip the rest of this tile row */
             continue;
         }
-        s64 cy = (s64)py * 16 + 8;
-        for (int px = bx0; px <= bx1; px++) {
-            s64 cx = (s64)px * 16 + 8;
-            s64 e0 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1) + bias0;
-            s64 e1 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2) + bias1;
-            s64 e2 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0) + bias2;
-            if ((e0 | e1 | e2) < 0) continue;
+        s64 cy = (s64)py * 16 + 8, cx = (s64)bx0 * 16 + 8;
+        /* the edge functions at the row's first pixel, then stepped one pixel at a time */
+        s64 e0 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1) + bias0;
+        s64 e1 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2) + bias1;
+        s64 e2 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0) + bias2;
+        s64 d0 = (y2 - y1) * 16, d1 = (y0 - y2) * 16, d2 = (y1 - y0) * 16;
+        int entered = 0;
+        for (int px = bx0; px <= bx1; px++, e0 -= d0, e1 -= d1, e2 -= d2) {
+            if ((e0 | e1 | e2) < 0) {
+                if (entered) break;   /* a triangle is convex: once left, the row is done */
+                continue;
+            }
+            entered = 1;
             if (scm == 1 && px >= sx0 && px <= sx1 && py >= sy0 && py <= sy1) continue;
             float l0 = (float)(e0 - bias0) * inv_area, l1 = (float)(e1 - bias1) * inv_area;
             float l2 = 1.0f - l0 - l1;
@@ -949,6 +1024,8 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
             float depth;
             if (wbuf) depth = (l0 * v0->a[PV_POS + 2] + l1 * v1->a[PV_POS + 2] + l2 * v2->a[PV_POS + 2]) * w * dscale + doff;
             else depth = l0 * v0->depth + l1 * v1->depth + l2 * v2->depth;
+            u32 off = tile_off((u32)px, t->h - 1 - (u32)py, t->w);
+            if (early_ds && (!depth_stencil(&rs->fb, t, off, depth) || !rs->color_on)) continue;
 
             sources src;
             for (int k = 0; k < 4; k++) src.primary[k] = to_u8(at[PV_COLOR + k]);
@@ -1007,7 +1084,8 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
                 for (int k = 0; k < 3; k++)
                     col[k] = (u8)lrintf((float)col[k] * f + (float)rs->fog_col[k] * (1.0f - f));
             }
-            fragment(&rs->fb, t, (u32)px, (u32)py, depth, col);
+            if (early_ds) color_out(&rs->fb, t, off, col);
+            else fragment(&rs->fb, t, off, depth, col);
         }
     }
 }
