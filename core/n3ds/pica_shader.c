@@ -5,7 +5,9 @@
  * (o), plus an address register (a0.xy), a loop counter (aL), two condition flags, 16
  * boolean and 4 integer constants. Which parts of a source register an instruction reads
  * (swizzle, negation) and which parts of the destination it writes come from an operand
- * descriptor table the game uploads with the code.
+ * descriptor table the game uploads with the code. The geometry shader also has SETEMIT
+ * and EMIT, which hand finished vertices and triangles to the rasterizer (SETEMIT's bits
+ * follow the picasso assembler).
  *
  * Floats follow the GPU's rule that 0 times anything (even infinity) is 0. */
 #include "pica.h"
@@ -22,6 +24,9 @@ typedef struct {
     int cmp[2];
     u32 bools;
     u32 ints[4];
+    int emit_vtx, emit_prim, emit_inv;   /* geometry shader: set by SETEMIT */
+    pica_emit_fn *emit;
+    void *user;
 } state;
 
 static inline float mul(float a, float b) {
@@ -201,7 +206,16 @@ static void run(state *st, u32 entry) {
                 if (sp < 24) stack[sp++] = (frame){to + 1, next, F_LOOP, iv & 0xFF, (s8)(iv >> 16)};
                 break;
             }
-            case 0x2A: case 0x2B: break;   /* EMIT, SETEMIT: geometry shaders, later */
+            case 0x2A:   /* EMIT: hands over the outputs as the vertex SETEMIT chose */
+                if (st->emit)
+                    st->emit(st->user, (float (*)[4])st->out, st->emit_vtx, st->emit_prim,
+                             st->emit_inv);
+                break;
+            case 0x2B:   /* SETEMIT: vertex slot (bits 24-25), make a triangle (23), invert (22) */
+                st->emit_vtx = ins >> 24 & 3;
+                st->emit_prim = ins >> 23 & 1;
+                st->emit_inv = ins >> 22 & 1;
+                break;
             case 0x2C: if (cond(st, ins)) next = to; break;   /* JMPC */
             case 0x2D:   /* JMPU: jump if the boolean is set (clear if num bit 0) */
                 if ((st->bools >> (ins >> 22 & 15) & 1) != (num & 1)) next = to;
@@ -226,17 +240,36 @@ static void run(state *st, u32 entry) {
     }
 }
 
+static void init(state *st, const pica_shader *sh, const u32 *uni, float in[16][4],
+                 float out[16][4]) {
+    memcpy(st->in, in, sizeof st->in);
+    memset(st->r, 0, sizeof st->r);
+    st->out = &out[0][0];
+    st->c = (const float (*)[4])sh->f;
+    st->code = sh->code;
+    st->desc = sh->desc;
+    st->a0[0] = st->a0[1] = st->al = 0;
+    st->cmp[0] = st->cmp[1] = 0;
+    st->bools = uni[0] & 0xFFFF;
+    for (int i = 0; i < 4; i++) st->ints[i] = uni[1 + i];
+    st->emit_vtx = st->emit_prim = st->emit_inv = 0;
+    st->emit = NULL;
+    st->user = NULL;
+}
+
+/* The geometry unit's registers start at 0x280: booleans, integers, then (0x28A) entry */
+void pica_run_gs(n3ds_pica *p, float in[16][4], pica_emit_fn *emit, void *user) {
+    state st;
+    float out[16][4] = {{0}};
+    init(&st, &p->gs, &p->regs[0x280], in, out);
+    st.emit = emit;
+    st.user = user;
+    run(&st, p->regs[0x28A] & 0xFFFF);
+    p->regs[0x280] |= 0x8000;   /* b15 turns on after the first run */
+}
+
 void pica_run_vs(n3ds_pica *p, float in[16][4], float out[16][4]) {
     state st;
-    memcpy(st.in, in, sizeof st.in);
-    memset(st.r, 0, sizeof st.r);
-    st.out = &out[0][0];
-    st.c = (const float (*)[4])p->vs.f;
-    st.code = p->vs.code;
-    st.desc = p->vs.desc;
-    st.a0[0] = st.a0[1] = st.al = 0;
-    st.cmp[0] = st.cmp[1] = 0;
-    st.bools = p->regs[0x2B0] & 0xFFFF;
-    for (int i = 0; i < 4; i++) st.ints[i] = p->regs[0x2B1 + i];
+    init(&st, &p->vs, &p->regs[0x2B0], in, out);
     run(&st, p->regs[0x2BA] & 0xFFFF);
 }

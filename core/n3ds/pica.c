@@ -7,7 +7,9 @@
  *
  * Drawing: the attribute loader reads each vertex from up to 12 buffers, the vertex
  * shader turns it into clip-space outputs, those are sorted by meaning (position,
- * colour, texture coordinates, ...) and grouped into triangles for the rasterizer. */
+ * colour, texture coordinates, ...) and grouped into triangles for the rasterizer.
+ * With the geometry stage on, the vertex shader's outputs go to the geometry shader
+ * instead, which makes the triangles itself. */
 #include "pica.h"
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,8 @@ enum {
     R_OUTMAP_TOTAL = 0x04F, R_OUTMAP_O0 = 0x050,
     R_VSH_INPUT_CFG = 0x2B9, R_VSH_PERM_LO = 0x2BB, R_VSH_PERM_HI = 0x2BC,
     R_VSH_OUTMASK = 0x2BD,
+    R_GEO_CONFIG = 0x229, R_GSH_MISC0 = 0x252, R_GSH_INPUT_CFG = 0x289,
+    R_GSH_PERM_LO = 0x28B, R_GSH_PERM_HI = 0x28C, R_GSH_OUTMASK = 0x28D,
     R_LIGHT_LUT_INDEX = 0x1C5, R_LIGHT_LUT_DATA = 0x1C8,
     R_FOG_LUT_INDEX = 0x0E6, R_FOG_LUT_DATA = 0x0E8,
     R_PROC_LUT_INDEX = 0x0AF, R_PROC_LUT_DATA = 0x0B0,
@@ -104,11 +108,11 @@ static void shader_write(n3ds_pica *p, pica_shader *sh, u32 r, u32 v) {
 
 /* ───────────── vertices ───────────── */
 
-/* Sorts shader outputs by meaning */
-static void map_outputs(n3ds_pica *p, float o[16][4], pica_vertex *v) {
+/* Sorts the outputs of the last shader stage by meaning */
+static void map_outputs(n3ds_pica *p, float o[16][4], u32 mask, pica_vertex *v) {
     memset(v, 0, sizeof *v);
     v->v[PV_COLOR + 3] = 1.0f;
-    u32 mask = p->regs[R_VSH_OUTMASK], total = p->regs[R_OUTMAP_TOTAL] & 7;
+    u32 total = p->regs[R_OUTMAP_TOTAL] & 7;
     u32 k = 0;
     for (u32 r = 0; r < 16 && k < total; r++) {
         if (!(mask >> r & 1)) continue;
@@ -120,16 +124,68 @@ static void map_outputs(n3ds_pica *p, float o[16][4], pica_vertex *v) {
     }
 }
 
-static void process(n3ds *s, float attrs[16][4]) {
+static int geo_on(const n3ds_pica *p) {
+    return (p->regs[R_GEO_CONFIG] & 3) == 2;
+}
+
+/* EMIT: SETEMIT chose the slot; a primitive flag makes a triangle of slots 0-2 */
+static void gs_emit(void *user, float out[16][4], int vtx, int prim, int inv) {
+    n3ds *s = user;
+    n3ds_pica *p = s->pica;
+    if (vtx > 2) return;
+    map_outputs(p, out, p->regs[R_GSH_OUTMASK], &p->gs_vtx[vtx]);
+    if (!prim) return;
+    p->triangles++;
+    if (inv) pica_triangle(s, &p->gs_vtx[0], &p->gs_vtx[2], &p->gs_vtx[1]);
+    else pica_triangle(s, &p->gs_vtx[0], &p->gs_vtx[1], &p->gs_vtx[2]);
+}
+
+/* Point mode: the vertex shader's outputs (each enabled register, in order) fill the
+ * geometry shader's input buffer; every `stride` of them, permuted into v0-v15, is one
+ * run. Variable-size and fixed-size primitive modes aren't done. */
+static void gs_feed(n3ds *s, float out[16][4]) {
+    n3ds_pica *p = s->pica;
+    const u32 *r = p->regs;
+    if (r[R_GSH_MISC0] & 3) {
+        if (!p->gs_warned++)
+            n3ds_log(s, "gpu: geometry shader mode %u isn't done", r[R_GSH_MISC0] & 3);
+        return;
+    }
+    u32 stride = (r[R_GSH_INPUT_CFG] & 0xF) + 1, mask = r[R_VSH_OUTMASK];
+    u64 perm = (u64)r[R_GSH_PERM_LO] | (u64)r[R_GSH_PERM_HI] << 32;
+    for (u32 k = 0; k < 16; k++) {
+        if (!(mask >> k & 1)) continue;
+        memcpy(p->gs_in[p->gs_n++], out[k], 16);
+        if (p->gs_n < stride) continue;
+        float in[16][4] = {{0}};
+        for (u32 i = 0; i < stride; i++) memcpy(in[perm >> (i * 4) & 0xF], p->gs_in[i], 16);
+        p->gs_n = 0;
+        pica_run_gs(p, in, gs_emit, s);
+    }
+}
+
+/* Runs the vertex shader on one vertex's attributes and passes the result on */
+static void shade(n3ds *s, float attrs[16][4], pica_vertex *v, int *have_v) {
     n3ds_pica *p = s->pica;
     float in[16][4] = {{0}}, out[16][4] = {{0}};
     u32 n = (p->regs[R_VSH_INPUT_CFG] & 0xF) + 1;
     u64 perm = (u64)p->regs[R_VSH_PERM_LO] | (u64)p->regs[R_VSH_PERM_HI] << 32;
     for (u32 i = 0; i < n; i++) memcpy(in[perm >> (i * 4) & 0xF], attrs[i], 16);
     pica_run_vs(p, in, out);
+    if (geo_on(p)) {
+        *have_v = 0;
+        gs_feed(s, out);
+        return;
+    }
+    map_outputs(p, out, p->regs[R_VSH_OUTMASK], v);
+    *have_v = 1;
+    pica_vertex_out(s, v);
+}
+
+static void process(n3ds *s, float attrs[16][4]) {
     pica_vertex v;
-    map_outputs(p, out, &v);
-    pica_vertex_out(s, &v);
+    int have;
+    shade(s, attrs, &v, &have);
 }
 
 /* Primitive assembly: triangle lists, strips and fans */
@@ -163,6 +219,7 @@ void pica_vertex_out(n3ds *s, const pica_vertex *v) {
 static void reset_primitive(n3ds_pica *p) {
     p->nstrip = 0;
     p->strip_odd = 0;
+    p->gs_n = 0;
 }
 
 static const u32 type_size[4] = {1, 1, 2, 4};
@@ -244,15 +301,10 @@ static void draw_vertices(n3ds *s, int indexed) {
             n3ds_log(s, "gpu: vertex %u outside memory", idx);
             return;
         }
-        float in[16][4] = {{0}}, out[16][4] = {{0}};
-        u32 n = (r[R_VSH_INPUT_CFG] & 0xF) + 1;
-        u64 perm = (u64)r[R_VSH_PERM_LO] | (u64)r[R_VSH_PERM_HI] << 32;
-        for (u32 k = 0; k < n; k++) memcpy(in[perm >> (k * 4) & 0xF], attrs[k], 16);
-        pica_run_vs(p, in, out);
         pica_vertex v;
-        map_outputs(p, out, &v);
-        if (indexed) cache[slot] = v, tag[slot] = idx, valid[slot] = 1;
-        pica_vertex_out(s, &v);
+        int have;
+        shade(s, attrs, &v, &have);
+        if (indexed && have) cache[slot] = v, tag[slot] = idx, valid[slot] = 1;
     }
 }
 

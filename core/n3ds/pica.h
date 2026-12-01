@@ -62,6 +62,11 @@ typedef struct n3ds_pica {
     pica_vertex strip[2];         /* primitive assembly between vertices */
     int nstrip, strip_odd;
 
+    float gs_in[16][4];           /* geometry shader input buffer: vertex shader outputs */
+    u32 gs_n;                     /*   so far, run once it holds a full stride */
+    pica_vertex gs_vtx[3];        /* vertices placed by SETEMIT and EMIT */
+    int gs_warned;
+
     u32 light_lut[24][256];
     u32 fog_lut[128];
     u32 proc_lut[8][256];
@@ -110,6 +115,10 @@ void pica_vertex_out(n3ds *s, const pica_vertex *v);   /* primitive assembly */
 
 /* pica_shader.c: runs the vertex shader on inputs v[16], fills out[16] */
 void pica_run_vs(n3ds_pica *p, float in[16][4], float out[16][4]);
+/* runs the geometry shader on v[16]; each EMIT calls emit with the outputs so far, the
+ * vertex slot SETEMIT chose (0-2), and whether to finish a triangle (and its winding) */
+typedef void pica_emit_fn(void *user, float out[16][4], int vtx, int prim, int inv);
+void pica_run_gs(n3ds_pica *p, float in[16][4], pica_emit_fn *emit, void *user);
 
 /* pica_raster.c */
 void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c);
