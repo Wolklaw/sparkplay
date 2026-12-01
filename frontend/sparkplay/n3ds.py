@@ -182,14 +182,41 @@ def play_engine(path: str, settings) -> Optional[str]:
     return "azahar" if azahar else None
 
 
+def extdata_id(path: str) -> int:
+    """The game's own extra data id, from its extended header (0 if it has none)."""
+    low = path.lower()
+    try:
+        ncch = 0
+        if low.endswith((".3ds", ".cci")):
+            ncch = struct.unpack("<I", _read(path, 0x120, 4))[0] * 0x200
+        raw = _read(path, ncch + 0x200 + 0x230, 8)
+        return struct.unpack("<Q", raw)[0] if len(raw) == 8 else 0
+    except (OSError, struct.error):
+        return 0
+
+
 def game_save(title_id: Optional[int], slot: int, settings) -> Optional[str]:
-    """The game's save on this console for the engine single-player games use, if it has one."""
+    """The game's newest save on this console, from either engine (each takes the other's
+    newer save when the game starts), if it has one."""
     if not title_id:
         return None
-    if own_core(settings):
-        path = spark_save_path(title_id, slot)
-        return path if os.path.exists(path) else None
-    return save_dir(title_id, slot)
+    found = [p for p in (spark_save_path(title_id, slot), save_dir(title_id, slot))
+             if p and os.path.exists(p)]
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def save_to_azahar(rom: str, slot: int) -> None:
+    """Before Azahar runs a game: hand it our core's save if that one is newer."""
+    tid = sniff(rom).get("title_id")
+    if not tid:
+        return
+    from . import save3ds
+    try:
+        msg = save3ds.into_azahar(slot, tid, spark_save_path(tid, slot))
+    except OSError as e:
+        msg = f"couldn't copy the save to Azahar ({e.strerror})"
+    if msg:
+        print(f"spark-play: {msg}", file=sys.stderr)
 
 
 def console_started(slot: int) -> bool:
@@ -472,6 +499,8 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
                   file=sys.stderr)
             return 2
         locks.append(fh)
+    for rom, slot in zip(roms, slots):
+        save_to_azahar(rom, slot)
 
     procs: List[subprocess.Popen] = []
     room = None

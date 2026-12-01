@@ -13,7 +13,7 @@ import sys
 import time
 from typing import List, Optional, Tuple
 
-from . import VERSION, core3ds as c3, n3ds, paths, player, sdl
+from . import VERSION, core3ds as c3, n3ds, paths, player, save3ds, sdl
 
 CANT_OPEN = 3            # main(): our core can't run this file (another engine might)
 FF_FRAMES = 3            # fast forward runs this many frames per frame shown
@@ -127,6 +127,11 @@ class Game:
         self.name = paths.stem(rom_path)
         self.save_file = n3ds.spark_save_path(console.title_id, slot)
         self.save_due = 0.0
+        try:
+            moved = save3ds.into_spark(slot, console.title_id, [n3ds.extdata_id(rom_path)],
+                                       self.save_file)
+        except OSError as e:
+            moved = f"Couldn't bring the save over from Azahar ({e.strerror})"
         self.load_saves()
 
         S.SDL_SetAppMetadata(b"Spark Play", VERSION.encode(), b"dev.wolklaw.SparkPlay")
@@ -179,6 +184,8 @@ class Game:
         self.stopped = None          # why the game stopped, once it has
         self.toast, self.toast_until, self.toast_bad = "", 0.0, False
         self.shown = 0               # frames run since the window opened
+        if moved:
+            self.say(moved, bad=not moved.startswith(("Brought", "Took")))
 
     # ── saves ──
     def load_saves(self):
