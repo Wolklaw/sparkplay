@@ -408,7 +408,7 @@ static void draw_vertices(n3ds *s, int indexed) {
     const u8 *ib = NULL;
     int wide = icfg >> 31;
     if (indexed) {
-        ib = mem_phys(s, (r[R_ATTR_BASE] << 3) + (icfg & 0x0FFFFFFF), count << wide);
+        ib = mem_phys_ro(s, (r[R_ATTR_BASE] << 3) + (icfg & 0x0FFFFFFF), count << wide);
         if (!ib) {
             n3ds_log(s, "gpu: index buffer outside memory");
             return;
@@ -572,7 +572,7 @@ static void run_list(n3ds *s, u32 addr, u32 size, int va) {
             n3ds_log(s, "gpu: command list %08x still jumping after %u lists, stopped", addr, hops);
             return;
         }
-        const u8 *base = va ? mem_host(s, addr, size) : mem_phys(s, addr, size);
+        const u8 *base = va ? mem_host_ro(s, addr, size) : mem_phys_ro(s, addr, size);
         if (!base) {
             n3ds_log(s, "gpu: command list %08x (%u bytes) outside memory", addr, size);
             return;

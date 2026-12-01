@@ -320,7 +320,7 @@ static u32 map_module(n3ds *s, u32 va, u32 buf, u32 size) {
     }
     for (u32 p = 0; p < size >> 12; p++) {
         u32 sp = (buf >> 12) + p, dp = (va >> 12) + p;
-        s->pt[dp] = s->pt[sp];
+        mem_set_page(s, dp, s->pt[sp]);
         s->page_state[dp] = MS_ALIAS_CODE;
         s->page_perm[dp] = MP_RX;
         s->page_state[sp] = MS_ALIASED;

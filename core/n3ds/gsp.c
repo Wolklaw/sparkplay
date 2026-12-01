@@ -74,7 +74,10 @@ void gsp_run_due(n3ds *s, u64 now) {
         memmove(g->pend_irq + i, g->pend_irq + i + 1, (size_t)(g->npend - i));
         memmove(g->pend_due + i, g->pend_due + i + 1, (size_t)(g->npend - i) * sizeof(u64));
         memmove(g->pend_job + i, g->pend_job + i + 1, (size_t)(g->npend - i) * sizeof(u32));
-        pica_sync_to(s, job);   /* the game may look at the results once it hears */
+        /* the game may look at the results once it hears: the pages the jobs still use
+         * are guarded, so it waits only if it touches them (or if they can't be) */
+        if (s->guard_unsafe) pica_sync_to(s, job);
+        mem_guard_release(s);
         interrupt(s, irq);   /* in order: jobs queued together finish in the order sent */
     }
 }
@@ -104,6 +107,7 @@ static void apply_swaps(n3ds *s) {
 void gsp_vblank(n3ds *s) {
     if (s->halted) return;
     apply_swaps(s);
+    pica_present(s);
     interrupt(s, IRQ_PDC0);
     interrupt(s, IRQ_PDC1);
 }
@@ -116,8 +120,8 @@ static void run_command(n3ds *s, const u32 *c) {
                  c[2], c[3], c[4], c[5], c[6], c[7]);
     switch (c[0] & 0xFF) {
     case 0x00: { /* RequestDma: source, destination, size. The source is often the
-                  * ordinary heap, whose pages need not sit together on the host. */
-        pica_sync(s);
+                  * ordinary heap, whose pages need not sit together on the host.
+                  * mem_move waits for the GPU's jobs on the pages it touches. */
         if (c[3] && mem_move(s, c[2], c[1], c[3]) < c[3])
             n3ds_log(s, "gpu: dma %08x -> %08x (%x bytes) outside memory", c[1], c[2], c[3]);
         interrupt_later(s, IRQ_DMA);
@@ -137,8 +141,7 @@ static void run_command(n3ds *s, const u32 *c) {
         pica_display_transfer(s, c);
         interrupt_later(s, IRQ_PPF);
         return;
-    case 0x04:   /* TextureCopy */
-        pica_sync(s);
+    case 0x04:   /* TextureCopy (mem_move waits for the jobs on its pages) */
         pica_texture_copy(s, c);
         interrupt_later(s, IRQ_PPF);
         return;

@@ -55,7 +55,7 @@ static inline u32 rd8(arm11 *c, u32 a) {
 }
 
 static inline void wr32(arm11 *c, u32 a, u32 v) {
-    u8 *p = c->pt[a >> ARM_PAGE_BITS];
+    u8 *p = c->wpt[a >> ARM_PAGE_BITS];
     if (p && (a & 0xFFF) <= 0xFFC) {
         memcpy(p + (a & 0xFFF), &v, 4);
         return;
@@ -68,7 +68,7 @@ static inline void wr32(arm11 *c, u32 a, u32 v) {
 }
 
 static inline void wr16(arm11 *c, u32 a, u32 v) {
-    u8 *p = c->pt[a >> ARM_PAGE_BITS];
+    u8 *p = c->wpt[a >> ARM_PAGE_BITS];
     if (p && (a & 0xFFF) <= 0xFFE) {
         u16 h = (u16)v;
         memcpy(p + (a & 0xFFF), &h, 2);
@@ -83,7 +83,7 @@ static inline void wr16(arm11 *c, u32 a, u32 v) {
 }
 
 static inline void wr8(arm11 *c, u32 a, u32 v) {
-    u8 *p = c->pt[a >> ARM_PAGE_BITS];
+    u8 *p = c->wpt[a >> ARM_PAGE_BITS];
     if (p) {
         p[a & 0xFFF] = (u8)v;
         return;
@@ -1204,7 +1204,7 @@ static void build_tables(void) {
 
 void arm11_init(arm11 *c, u8 **page_table, const arm11_hooks *hooks, void *user) {
     memset(c, 0, sizeof *c);
-    c->pt = page_table;
+    c->pt = c->wpt = page_table;
     c->hooks = *hooks;
     c->user = user;
     if (!tables_ready) build_tables();   /* the tables are the same for every CPU */

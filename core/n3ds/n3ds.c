@@ -36,8 +36,15 @@ static u32 cur_pc(n3ds *s) { return s->cpu.r[15] - ((s->cpu.cpsr & PSR_T) ? 4 : 
 
 /* Pages with no memory behind them: a bad pointer in the game (or something we don't
  * emulate yet) */
+/* A hole in the CPU's page tables: no memory, or a page the GPU is still using (mem.c) */
 static u32 hook_read(void *user, u32 addr, int bytes) {
     n3ds *s = user;
+    const u8 *h = mem_cpu_fault(s, addr, 0);
+    if (h) {
+        u32 v = 0;
+        memcpy(&v, h, (size_t)bytes);
+        return v;
+    }
     n3ds_halt(s, "the game read %d bytes at %08x, where there is no memory (pc %08x)", bytes,
               addr, cur_pc(s));
     return 0;
@@ -45,6 +52,11 @@ static u32 hook_read(void *user, u32 addr, int bytes) {
 
 static void hook_write(void *user, u32 addr, u32 value, int bytes) {
     n3ds *s = user;
+    u8 *h = mem_cpu_fault(s, addr, 1);
+    if (h) {
+        memcpy(h, &value, (size_t)bytes);
+        return;
+    }
     n3ds_halt(s, "the game wrote %08x (%d bytes) at %08x, where there is no memory (pc %08x)",
               value, bytes, addr, cur_pc(s));
 }
@@ -89,7 +101,8 @@ n3ds *n3ds_create(n3ds_read_fn read, void *user, u64 file_size, char *err, size_
         s->has_romfs = 1;
     }
     static const arm11_hooks hooks = {hook_read, hook_write, kernel_svc, hook_undef, hook_bkpt};
-    arm11_init(&s->cpu, s->pt, &hooks, s);
+    arm11_init(&s->cpu, s->rpt, &hooks, s);
+    s->cpu.wpt = s->wpt;
     if (kernel_init(s)) {
         snprintf(err, errlen, "Couldn't start the game's main thread.");
         n3ds_destroy(s);

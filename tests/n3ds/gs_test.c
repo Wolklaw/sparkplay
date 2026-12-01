@@ -22,7 +22,9 @@ u8 *mem_phys(n3ds *s, u32 pa, u32 len) {
     return ram + (pa - N3DS_FCRAM_PADDR);
 }
 
-u8 *mem_host(n3ds *s, u32 va, u32 len) {
+const u8 *mem_phys_ro(n3ds *s, u32 pa, u32 len) { return mem_phys(s, pa, len); }
+
+const u8 *mem_host_ro(n3ds *s, u32 va, u32 len) {
     (void)s, (void)va, (void)len;
     return NULL;
 }

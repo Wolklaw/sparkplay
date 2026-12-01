@@ -312,6 +312,8 @@ void stream_sync(n3ds_stream *st) {
 
 unsigned stream_pushed(const n3ds_stream *st) { return st ? LOAD(st->tail) : 0; }
 
+unsigned stream_completed(const n3ds_stream *st) { return st ? LOAD(st->completed) : 0; }
+
 void stream_sync_to(n3ds_stream *st, unsigned jobs) {
     if (st && reached(LOAD(st->tail), jobs)) stream_wait(st, jobs);
 }

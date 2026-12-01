@@ -245,6 +245,8 @@ void pica_jobs_free(n3ds_pica *p);   /* finishes the queued jobs first */
 void pica_decode_color(u32 fmt, const u8 *p, u8 rgba[4]);
 void pica_encode_color(u32 fmt, u8 *p, const u8 rgba[4]);
 u32 pica_color_bytes(u32 fmt);
+void pica_screen_cols(const u8 *src, u32 fmt, u32 stride, u32 cols, u32 x0, u32 x1, u8 *rgb);
+const u8 *pica_screen_source(n3ds *s, int screen, u32 *fmt, u32 *stride, u32 *cols);
 static inline u32 pica_morton(u32 x, u32 y) {
     return (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
 }

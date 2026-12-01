@@ -1149,15 +1149,23 @@ n3ds_workers *pica_workers(n3ds_pica *p) {
  * later ones wait for it. Transfers and fills, split by rows or bytes, are always
  * exclusive. */
 
-enum { JOB_DRAW, JOB_XFER, JOB_FILL };
+enum { JOB_DRAW, JOB_XFER, JOB_FILL, JOB_PRESENT };
 #define JOB_RING 64
 #define SPANS 32
+
+/* A copy of what both screens show at a vblank, for n3ds_screen */
+typedef struct {
+    const u8 *src[2];             /* NULL: nothing on that screen */
+    u32 fmt[2], stride[2], cols[2];
+    u8 *rgb[2];
+} present_job;
 
 typedef struct {
     int kind, solo;               /* solo: one thread does it all */
     union {
         pica_xfer_job xfer;
         pica_fill_job fill;
+        present_job present;
     } u;
     wv *tris;                     /* the draw call's triangles, three corners each */
     u32 ntris, cap;
@@ -1178,6 +1186,12 @@ struct pica_jobs {
     gjob *slot;                   /* JOB_RING of them */
     span wr[SPANS], rd[SPANS];    /* what the jobs since the last exclusive one touch */
     int nwr, nrd;
+    /* Screens as of the last vblanks: present n fills shot[n & 1]; n3ds_screen shows the
+     * one before the last, which the GPU has long finished while the game went on */
+    u8 *shot[2][2];
+    int shot_ok[2][2];
+    u32 shot_mark[2];
+    u32 presents;
 };
 
 static void job_run(void *ctx, unsigned slot, int part, int parts) {
@@ -1194,6 +1208,15 @@ static void job_run(void *ctx, unsigned slot, int part, int parts) {
         return;
     case JOB_XFER:
         pica_xfer_part(&j->u.xfer, part, parts);
+        return;
+    case JOB_PRESENT:
+        for (int k = 0; k < 2; k++) {
+            const present_job *pr = &j->u.present;
+            if (!pr->src[k]) continue;
+            u32 c = pr->cols[k];
+            pica_screen_cols(pr->src[k], pr->fmt[k], pr->stride[k], c, c * (u32)part / (u32)parts,
+                             c * (u32)(part + 1) / (u32)parts, pr->rgb[k]);
+        }
         return;
     default:
         pica_fill_part(&j->u.fill, part, parts);
@@ -1248,6 +1271,20 @@ static void spans_of(const rstate *rs, draw_spans *d) {
                                      (uintptr_t)(top->data + level_bytes(top->w, top->h, x->fmt)), 0, 0, 0};
         }
     }
+}
+
+/* The CPU keeps off what the job just queued uses until it's done (mem.c) */
+static void guard_spans(n3ds *s, struct pica_jobs *q, const draw_spans *d) {
+    if (!q->stream) return;
+    u32 mark = stream_pushed(q->stream);
+    for (int i = 0; i < d->nwr; i++)
+        mem_guard(s, (const u8 *)d->wr[i].lo, (const u8 *)d->wr[i].hi, GUARD_W, mark);
+    for (int i = 0; i < d->nrd; i++)
+        mem_guard(s, (const u8 *)d->rd[i].lo, (const u8 *)d->rd[i].hi, GUARD_R, mark);
+}
+
+static void guard_one(n3ds *s, struct pica_jobs *q, const u8 *p, u32 n, int bits) {
+    if (q->stream && n) mem_guard(s, p, p + n, bits, stream_pushed(q->stream));
 }
 
 static int overlaps(const span *a, const span *b) { return a->lo < b->hi && b->lo < a->hi; }
@@ -1322,6 +1359,7 @@ void pica_flush(n3ds *s) {
     j->solo = reads_own_target(&d);
     int excl = j->solo || hazard(q, &d) || !record(q, &d);
     submit(p, slot, excl);
+    guard_spans(s, q, &d);
 }
 
 void pica_queue_xfer(n3ds *s, const pica_xfer_job *x, int solo) {
@@ -1335,6 +1373,8 @@ void pica_queue_xfer(n3ds *s, const pica_xfer_job *x, int solo) {
     gjob *j = &q->slot[slot];
     j->kind = JOB_XFER, j->solo = solo, j->u.xfer = *x;
     submit(p, slot, 1);
+    guard_one(s, q, x->in, x->raw ? x->raw : x->iw * x->ih * x->ib, GUARD_R);
+    guard_one(s, q, x->out, x->raw ? x->raw : x->ow * x->oh * x->ob, GUARD_W);
 }
 
 void pica_queue_fill(n3ds *s, const pica_fill_job *f) {
@@ -1348,6 +1388,54 @@ void pica_queue_fill(n3ds *s, const pica_fill_job *f) {
     gjob *j = &q->slot[slot];
     j->kind = JOB_FILL, j->solo = 0, j->u.fill = *f;
     submit(p, slot, 1);
+    guard_one(s, q, f->p, f->n, GUARD_W);
+}
+
+void pica_present(n3ds *s) {
+    n3ds_pica *p = s->pica;
+    struct pica_jobs *q = p ? get_jobs(p) : NULL;
+    if (!q) return;
+    u32 b = q->presents & 1;
+    for (int k = 0; k < 2; k++)
+        if (!q->shot[b][k] && !(q->shot[b][k] = malloc((k ? 320 : 400) * 240 * 3))) return;
+    unsigned slot = take_slot(q);
+    gjob *j = &q->slot[slot];
+    present_job *pr = &j->u.present;
+    draw_spans d = {.nwr = 0, .nrd = 0};
+    for (int k = 0; k < 2; k++) {
+        pr->src[k] = pica_screen_source(s, k, &pr->fmt[k], &pr->stride[k], &pr->cols[k]);
+        pr->rgb[k] = q->shot[b][k];
+        q->shot_ok[b][k] = pr->src[k] != NULL;
+        if (pr->src[k])
+            d.rd[d.nrd++] = (span){(uintptr_t)pr->src[k],
+                                   (uintptr_t)(pr->src[k] + pr->stride[k] * (pr->cols[k] - 1) +
+                                               240 * pica_color_bytes(pr->fmt[k])), 0, 0, 0};
+    }
+    j->kind = JOB_PRESENT, j->solo = 0;
+    int excl = hazard(q, &d) || !record(q, &d);
+    submit(p, slot, excl);
+    guard_spans(s, q, &d);
+    q->shot_mark[b] = pica_job_mark(s);
+    q->presents++;
+}
+
+int n3ds_screen(n3ds *s, int screen, u8 *rgb) {
+    struct pica_jobs *q = s->pica ? s->pica->jobs : NULL;
+    screen &= 1;
+    if (!q || !q->shot[0][0]) {   /* no copies (out of memory): the screen as it is now */
+        pica_sync(s);
+        u32 fmt, stride, cols;
+        const u8 *src = pica_screen_source(s, screen, &fmt, &stride, &cols);
+        if (!src) return 0;
+        pica_screen_cols(src, fmt, stride, cols, 0, cols, rgb);
+        return 1;
+    }
+    if (q->presents < 2) return 0;
+    u32 b = (q->presents - 2) & 1;
+    if (!q->shot_ok[b][screen]) return 0;
+    pica_sync_to(s, q->shot_mark[b]);
+    memcpy(rgb, q->shot[b][screen], (screen ? 320 : 400) * 240 * 3);
+    return 1;
 }
 
 void pica_sync(n3ds *s) {
@@ -1356,6 +1444,10 @@ void pica_sync(n3ds *s) {
 
 u32 pica_job_mark(n3ds *s) {
     return s->pica && s->pica->jobs ? stream_pushed(s->pica->jobs->stream) : 0;
+}
+
+u32 pica_jobs_done(n3ds *s) {
+    return s->pica && s->pica->jobs ? stream_completed(s->pica->jobs->stream) : 0;
 }
 
 void pica_sync_to(n3ds *s, u32 mark) {
@@ -1367,6 +1459,7 @@ void pica_jobs_free(n3ds_pica *p) {
     if (!q) return;
     stream_free(q->stream);
     for (int i = 0; i < JOB_RING; i++) free(q->slot[i].tris);
+    for (int i = 0; i < 4; i++) free(q->shot[i / 2][i % 2]);
     free(q->slot);
     free(q);
     p->jobs = NULL;

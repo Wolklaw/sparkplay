@@ -320,6 +320,14 @@ typedef void (*n3ds_service_fn)(n3ds *s, n3ds_obj *session, u32 *cmd);
 struct n3ds {
     arm11 cpu;
     u8 **pt;                      /* page table, ARM_PAGES entries */
+    u8 **rpt, **wpt;              /* what the CPU reads and writes through: pt, minus the
+                                   * pages the GPU's jobs in flight use (mem.c, guards) */
+    u8 *guard;                    /* per physical page (FCRAM, then VRAM): GUARD_* bits */
+    u32 *guard_mark;              /* the job mark that has to be reached to release it */
+    u32 *guard_list, guard_n;     /* the guarded pages */
+    u16 *phys_maps;               /* per physical page: how many virtual pages map it */
+    int guard_unsafe;             /* a guarded page is also mapped where we can't guard it */
+    u32 guard_unsafe_mark;
     u8 *page_state, *page_perm;   /* per virtual page */
     u8 *fcram, *vram, *dsp, *config, *shared, *tls;
     u8 *fcram_used;               /* per FCRAM page: 1 = allocated */
@@ -502,9 +510,28 @@ void pica_memory_fill(n3ds *s, u32 start, u32 value, u32 end, u32 control);   /*
 void pica_sync(n3ds *s);
 u32 pica_job_mark(n3ds *s);
 void pica_sync_to(n3ds *s, u32 mark);
+u32 pica_jobs_done(n3ds *s);   /* the mark reached so far (no waiting) */
+/* At vblank: queues a copy of what both screens show now, for n3ds_screen */
+void pica_present(n3ds *s);
 /* The picture on a screen (0 = top 400x240, 1 = bottom 320x240) as RGB rows from the top
- * left; 0 if nothing is shown there yet */
+ * left; 0 if nothing is shown there yet. With the GPU on its own threads this is the
+ * frame before the last vblank's, so the game can go on while the GPU finishes. */
 int n3ds_screen(n3ds *s, int screen, u8 *rgb);
+
+/* Page guards (mem.c). The GPU's jobs run while the game goes on, so the pages they write
+ * are hidden from the CPU, and the ones they read are made read-only, until they are done.
+ * Touching one (the CPU through its page table's holes, our services through mem_host and
+ * friends) waits for the job first. A page also mapped somewhere we don't watch makes the
+ * guards unsafe: then the "done" interrupts wait for the GPU, as they used to. */
+enum { GUARD_R = 1, GUARD_W = 2, GUARD_LOST = 4 };
+void mem_guard(n3ds *s, const u8 *lo, const u8 *hi, int bits, u32 mark);
+void mem_guard_release(n3ds *s);       /* lifts the guards of the jobs done so far */
+void mem_guard_drain(n3ds *s);         /* waits for the GPU and lifts every guard */
+void mem_set_page(n3ds *s, u32 vpage, u8 *host);  /* the only way to change s->pt */
+u8 *mem_cpu_fault(n3ds *s, u32 va, int write);   /* the CPU hit a hole: host byte, or NULL */
+u8 *mem_host_gpu(n3ds *s, u32 va, u32 len);      /* mem_host without the guards (GPU jobs) */
+const u8 *mem_host_ro(n3ds *s, u32 va, u32 len); /* mem_host for reading only */
+const u8 *mem_phys_ro(n3ds *s, u32 pa, u32 len); /* mem_phys for reading, after the GPU's writes */
 
 /* Copies between the game's memory and the host, page by page; returns bytes copied
  * (short if the game's buffer runs into unmapped memory) */

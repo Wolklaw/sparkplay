@@ -66,6 +66,7 @@ struct arm11 {
     int excl_valid;
 
     u8 **pt;          /* ARM_PAGES entries; host memory for each 4 KB page, or NULL */
+    u8 **wpt;         /* the same for writes (pt unless set apart: a page can be readable only) */
     arm11_hooks hooks;
     void *user;
 

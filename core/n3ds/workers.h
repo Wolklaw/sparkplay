@@ -30,6 +30,7 @@ unsigned stream_slot(n3ds_stream *st);
 void stream_push(n3ds_stream *st, int exclusive);
 void stream_sync(n3ds_stream *st);         /* waits until every queued job is done */
 unsigned stream_pushed(const n3ds_stream *st);         /* jobs queued so far */
+unsigned stream_completed(const n3ds_stream *st);      /* jobs every thread has finished */
 void stream_sync_to(n3ds_stream *st, unsigned jobs);   /* waits for the first `jobs` of them */
 void stream_free(n3ds_stream *st);         /* finishes the queue, then stops the threads */
 

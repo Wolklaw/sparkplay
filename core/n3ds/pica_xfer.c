@@ -92,7 +92,7 @@ void pica_display_transfer(n3ds *s, const u32 *c) {
     u32 ifmt = flags >> 8 & 7, ofmt = flags >> 12 & 7;
     if (ifmt > CF_RGBA4 || ofmt > CF_RGBA4 || !iw || !ih || !ow || !oh) return;
     u32 ib = pica_color_bytes(ifmt), ob = pica_color_bytes(ofmt);
-    u8 *in = mem_host(s, c[1], iw * ih * ib), *out = mem_host(s, c[2], ow * oh * ob);
+    u8 *in = mem_host_gpu(s, c[1], iw * ih * ib), *out = mem_host_gpu(s, c[2], ow * oh * ob);
     if (!in || !out) {
         n3ds_log(s, "gpu: display transfer %08x -> %08x outside memory", c[1], c[2]);
         return;
@@ -149,7 +149,7 @@ void pica_xfer_part(const pica_xfer_job *j, int part, int parts) {
 /* GX command 2, MemoryFill: fills [start, end) with a 16-, 24- or 32-bit value */
 void pica_memory_fill(n3ds *s, u32 start, u32 value, u32 end, u32 control) {
     if (!start || end <= start || end - start > 0x01000000u) return;
-    u8 *p = mem_host(s, start, end - start);
+    u8 *p = mem_host_gpu(s, start, end - start);
     if (!p) return;
     pica_fill_job f = {.p = p, .n = end - start, .value = value, .width = control >> 8 & 3};
     pica_queue_fill(s, &f);
@@ -201,18 +201,11 @@ void pica_texture_copy(n3ds *s, const u32 *c) {
     }
 }
 
-/* The picture on a screen (0 = top, 400x240; 1 = bottom, 320x240) as RGB rows from the
- * top left. Returns 0 if the game hasn't shown anything there yet. */
-int n3ds_screen(n3ds *s, int screen, u8 *rgb) {
-    pica_sync(s);
-    const u32 *fb = s->gsp.fb[screen & 1];
-    u32 cols = screen ? 320 : 400, fmt = fb[4] & 7, stride = fb[3];
-    if (!fb[1] || fmt > CF_RGBA4) return 0;
+/* Columns x0..x1 of a framebuffer (stored column by column, bottom row first) as RGB rows
+ * from the top left of a picture cols wide */
+void pica_screen_cols(const u8 *src, u32 fmt, u32 stride, u32 cols, u32 x0, u32 x1, u8 *rgb) {
     u32 bpp = pica_color_bytes(fmt);
-    if (stride < 240 * bpp) stride = 240 * bpp;
-    u8 *src = mem_host(s, fb[1], stride * (cols - 1) + 240 * bpp);
-    if (!src) return 0;
-    for (u32 x = 0; x < cols; x++) {
+    for (u32 x = x0; x < x1; x++) {
         const u8 *col = src + x * stride;
         for (u32 y = 0; y < 240; y++) {
             u8 px[4];
@@ -221,5 +214,14 @@ int n3ds_screen(n3ds *s, int screen, u8 *rgb) {
             o[0] = px[0], o[1] = px[1], o[2] = px[2];
         }
     }
-    return 1;
+}
+
+/* Where a screen's picture is now: its memory, format, stride and width; NULL if none */
+const u8 *pica_screen_source(n3ds *s, int screen, u32 *fmt, u32 *stride, u32 *cols) {
+    const u32 *fb = s->gsp.fb[screen & 1];
+    *cols = screen ? 320 : 400, *fmt = fb[4] & 7, *stride = fb[3];
+    if (!fb[1] || *fmt > CF_RGBA4) return NULL;
+    u32 bpp = pica_color_bytes(*fmt);
+    if (*stride < 240 * bpp) *stride = 240 * bpp;
+    return mem_host_gpu(s, fb[1], *stride * (*cols - 1) + 240 * bpp);
 }
