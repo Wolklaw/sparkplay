@@ -3,14 +3,15 @@
  * where it stopped.
  *
  *   build/n3ds_boot game.3ds [frames] [-t] [-s prefix] [-k frame:buttons]... [-T frame:x,y]... [-S frame]...
- *                   [-P save.bin]
+ *                   [-P save.bin] [-W sound.wav]
  *
  * -t logs every system call and request; -s writes both screens at the end to
  * prefix-top.png and prefix-bottom.png; -k holds buttons for 10 frames from the
  * given frame, for example -k 600:start or -k 900:a+up; -T touches the bottom
  * screen for 10 frames, for example -T 900:160,120; -S frame also writes the
  * screens at that frame, to prefix-frame-top.png and prefix-frame-bottom.png;
- * -P loads the game's saves from a file (if it exists) and writes them back at the end.
+ * -P loads the game's saves from a file (if it exists) and writes them back at the end;
+ * -W writes what the game played to a WAV file.
  *
  * Exits 0 if it ran every frame, 1 if the game halted. */
 #define _FILE_OFFSET_BITS 64
@@ -25,6 +26,29 @@ static int read_file(void *user, u64 off, void *buf, u32 len) {
     FILE *f = user;
     if (fseeko(f, (off_t)off, SEEK_SET)) return -1;
     return fread(buf, 1, len, f) == len ? 0 : -1;
+}
+
+/* A 16-bit stereo WAV whose sizes are filled in at the end */
+static void wav_header(FILE *f, u32 frames) {
+    u32 data = frames * 4, rate = N3DS_AUDIO_RATE, bytes = rate * 4;
+    u8 h[44];
+    memcpy(h, "RIFF", 4);
+    u32 riff = 36 + data;
+    memcpy(h + 4, &riff, 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    u32 fmt = 16;
+    u16 pcm = 1, ch = 2, align = 4, bits = 16;
+    memcpy(h + 16, &fmt, 4);
+    memcpy(h + 20, &pcm, 2);
+    memcpy(h + 22, &ch, 2);
+    memcpy(h + 24, &rate, 4);
+    memcpy(h + 28, &bytes, 4);
+    memcpy(h + 32, &align, 2);
+    memcpy(h + 34, &bits, 2);
+    memcpy(h + 36, "data", 4);
+    memcpy(h + 40, &data, 4);
+    fseek(f, 0, SEEK_SET);
+    fwrite(h, 1, sizeof h, f);
 }
 
 static n3ds *g_s;
@@ -197,6 +221,7 @@ int main(int argc, char **argv) {
     const char *shot = NULL;
     const char *font = NULL;
     const char *savefile = NULL;
+    const char *wavfile = NULL;
     const char *sysdata[4];
     int nsysdata = 0;
     enum { MAX_DUMPS = 8, MAX_EVENTS = 512 };
@@ -211,6 +236,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "-F") && i + 1 < argc) font = argv[++i];
         else if (!strcmp(argv[i], "-P") && i + 1 < argc) savefile = argv[++i];
+        else if (!strcmp(argv[i], "-W") && i + 1 < argc) wavfile = argv[++i];
         else if (!strcmp(argv[i], "-Y") && i + 1 < argc && nsysdata < 4) sysdata[nsysdata++] = argv[++i];
         else if ((!strcmp(argv[i], "-m") && ndump == MAX_DUMPS) || (!strcmp(argv[i], "-k") && npress == MAX_EVENTS) ||
                  (!strcmp(argv[i], "-T") && ntouch == MAX_EVENTS) || (!strcmp(argv[i], "-S") && nshot == MAX_EVENTS)) {
@@ -250,7 +276,7 @@ int main(int argc, char **argv) {
         else frames = strtol(argv[i], NULL, 0);
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-F font.bcfnt] [-P save] [-Y titleid:file]... [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-F font.bcfnt] [-P save] [-W sound.wav] [-Y titleid:file]... [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -292,6 +318,11 @@ int main(int argc, char **argv) {
            s->title.title, s->title.text.addr, s->title.priority, s->linear_base);
 
     struct timespec a, b;
+    FILE *wav = wavfile ? fopen(wavfile, "wb") : NULL;
+    if (wavfile && !wav) fprintf(stderr, "can't write %s\n", wavfile);
+    if (wav) wav_header(wav, 0);
+    u32 wav_frames = 0;
+    u64 loud = 0;
     clock_gettime(CLOCK_MONOTONIC, &a);
     for (long i = 0; i < frames && !s->halted; i++) {
         u32 keys = 0;
@@ -303,6 +334,13 @@ int main(int argc, char **argv) {
             if (i >= touch_at[k] && i < touch_at[k] + 10)
                 s->hid.touching = 1, s->hid.touch_x = (u16)touch_x[k], s->hid.touch_y = (u16)touch_y[k];
         n3ds_run_frame(s);
+        s16 pcm[4096 * 2];
+        size_t got;
+        while ((got = n3ds_audio(s, pcm, 4096)) > 0) {
+            for (size_t k = 0; k < got * 2; k++) loud += pcm[k] > 256 || pcm[k] < -256;
+            if (wav) fwrite(pcm, 4, got, wav);
+            wav_frames += (u32)got;
+        }
         for (int k = 0; k < nshot && shot; k++)
             if (shot_at[k] == i + 1) {
                 char pre[1024];
@@ -326,6 +364,12 @@ int main(int argc, char **argv) {
         const u32 *fb = s->gsp.fb[scr];
         printf("%s framebuffer: %08x, stride %u, format %u\n", scr ? "bottom" : "top", fb[1],
                fb[3], fb[4] & 7);
+    }
+    printf("audio: %u samples, %.1f s, %llu loud\n", wav_frames, wav_frames / (double)N3DS_AUDIO_RATE,
+           (unsigned long long)loud);
+    if (wav) {
+        wav_header(wav, wav_frames);
+        fclose(wav);
     }
     if (shot) save_screens(s, shot);
     for (int i = 0; i < N3DS_MAX_THREADS; i++) {

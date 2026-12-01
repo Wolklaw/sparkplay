@@ -174,15 +174,56 @@ typedef struct {
     u16 ir_events[3];             /* ir:USER receive, send, connection status: never fire */
 } n3ds_hid;
 
-/* dsp::DSP: the audio processor. Its firmware isn't run yet: we answer the pipe
- * handshake and tick the frame counter so the game's audio code keeps going. */
+/* dsp::DSP: the audio processor. Its firmware isn't run: dsp.c does what the audio
+ * firmware does, mixing the game's sources each audio frame (160 samples). */
+#define N3DS_AUDIO_RATE 32728     /* samples a second: the 268 MHz clock / 8192 */
+#define N3DS_DSP_SOURCES 24
+#define N3DS_DSP_QUEUE 8
+
+typedef struct {
+    u32 paddr, count;             /* physical address, length in samples */
+    u16 seq;                      /* the game's sequence number for it */
+    u8 looping, has_adpcm;        /* has_adpcm: start from the decoder state below */
+    u16 adpcm_ps;
+    s16 adpcm_h[2];
+} n3ds_dsp_buf;
+
+typedef struct {
+    u8 playing;                   /* the game says play (play status) */
+    u8 format;                    /* bits 0-1 channels, 2-3 encoding (PCM8, PCM16, ADPCM) */
+    u8 filters;                   /* bit 0 one-pole filter, bit 1 biquad */
+    u8 changed;                   /* the current buffer changed since the game last looked */
+    u16 sync;                     /* the game's sync count, echoed in the status */
+    u16 last_seq;                 /* the last buffer that finished */
+    float rate;                   /* source samples per output sample */
+    float mix[4];                 /* main bus: front left, front right, back left, back right */
+    s16 coef[16];                 /* ADPCM predictor pairs */
+    s16 mono[2], biquad[5];       /* filter coefficients (1.15 and 2.14) */
+    float mono_y, bq_x[2][2], bq_y[2][2];
+    n3ds_dsp_buf cur;             /* the buffer playing, if have_cur */
+    u8 have_cur;
+    n3ds_dsp_buf queue[N3DS_DSP_QUEUE];
+    int queued;
+    u32 pos;                      /* samples of cur read so far */
+    u16 ps;                       /* ADPCM decoder: frame header, history */
+    s16 hist[2];
+    s16 s0[2], s1[2];             /* the two samples output falls between */
+    float frac;
+} n3ds_dsp_src;
+
 typedef struct {
     u16 sem_obj;                  /* event the game waits on for the DSP's semaphore */
     u16 irq_obj[3][4];            /* events per (interrupt, channel) the game registered */
     u8 pipe[4][64];               /* data waiting for the game, per pipe */
     u32 pipe_len[4];
-    u16 frame;                    /* audio frame counter in the shared regions */
     int running;                  /* the game started audio (state command 0) */
+    u64 next_frame;               /* tick of the next audio frame */
+    u16 last_counter;             /* frame counter of the configuration last read */
+    u8 have_counter;
+    float volume;                 /* master volume */
+    n3ds_dsp_src src[N3DS_DSP_SOURCES];
+    s16 out[16384 * 2];           /* mixed stereo samples for the frontend (a ring) */
+    u32 out_r, out_w;
 } n3ds_dsp;
 
 /* System settings the game asks cfg for */
@@ -347,6 +388,9 @@ int n3ds_save_set(n3ds *s, const void *data, u32 size);
 int n3ds_save_dirty(n3ds *s);
 void *n3ds_save_get(n3ds *s, u32 *size);
 void n3ds_save_free(void *blob);
+/* Audio: up to max_frames stereo samples (left, right) mixed since the last call, at
+ * N3DS_AUDIO_RATE. Returns how many were written. */
+size_t n3ds_audio(n3ds *s, s16 *out, size_t max_frames);
 
 /* ───────────── internal ───────────── */
 void n3ds_log(n3ds *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -416,7 +460,8 @@ void hid_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void hid_update(n3ds *s);   /* end of a frame: the input the frontend set, to the game */
 void ir_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_service(n3ds *s, n3ds_obj *session, u32 *cmd);
-void dsp_update(n3ds *s);   /* end of a frame: the audio frames that went by */
+void dsp_run_due(n3ds *s, u64 now);   /* audio frames that are due */
+u64 dsp_next_event(const n3ds *s);
 void cfg_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void ro_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void y2r_service(n3ds *s, n3ds_obj *session, u32 *cmd);

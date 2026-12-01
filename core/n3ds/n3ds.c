@@ -143,7 +143,6 @@ void n3ds_run_frame(n3ds *s) {
         arm11_run(&s->cpu, n ? (s64)n : 1);
     }
     hid_update(s);
-    dsp_update(s);
     gsp_vblank(s);
     s->frame_end += N3DS_FRAME_TICKS;
     s->frames++;

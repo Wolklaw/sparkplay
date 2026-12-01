@@ -387,10 +387,13 @@ void kernel_run_due(n3ds *s, u64 now) {
         }
     }
     gsp_run_due(s, now);
+    dsp_run_due(s, now);
 }
 
 u64 kernel_next_event(n3ds *s) {
     u64 next = gsp_next_event(s);
+    u64 audio = dsp_next_event(s);
+    if (audio < next) next = audio;
     for (int i = 0; i < s->timer_count; i++) {
         n3ds_obj *o = &s->objs[s->timers[i]];
         if (o->u.tm.active && o->u.tm.next < next) next = o->u.tm.next;
