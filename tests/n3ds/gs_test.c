@@ -43,6 +43,11 @@ void workers_run(n3ds_workers *w, void (*fn)(void *ctx, int part, int parts), vo
 n3ds_workers *pica_workers(n3ds_pica *p) { (void)p; return NULL; }
 void pica_flush(n3ds *s) { (void)s; }
 void pica_jobs_free(n3ds_pica *p) { (void)p; }
+/* save states aren't part of this test */
+void sw_put(n3ds_sw *w, const void *data, size_t n) { (void)w, (void)data, (void)n; }
+const u8 *sr_get(n3ds_sr *r, size_t n) { (void)r, (void)n; return NULL; }
+void pica_shots_save(n3ds *s, n3ds_sw *w) { (void)s, (void)w; }
+void pica_shots_load(n3ds *s, n3ds_sr *r) { (void)s, (void)r; }
 
 static float tri[16][3][2];   /* x and the colour's red of each corner */
 static int ntri;

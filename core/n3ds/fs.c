@@ -432,7 +432,7 @@ void fs_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         } else if (cmd[2] == ARCH_SELFNCCH) {
             rc = open_self(s, bin, binlen, &h);
         } else if ((rc = archive_open(s, cmd[2], abin, abinlen, &ah)) == R_OK) {
-            int a = (int)ah - 1;
+            u32 a = (u32)(ah - 1) % (sizeof s->fs.arch / sizeof s->fs.arch[0]);   /* the slot archive_open took */
             n3ds_fs_store *st = archive_store(s, (u32)ah, 0);
             int store = s->fs.arch[a].store;
             rc = st ? open_node(s, st, path, cmd[7], &h)
