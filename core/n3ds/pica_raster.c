@@ -1,0 +1,636 @@
+/* Spark Play 3DS core: PICA200 rasterizer.
+ *
+ * Triangles arrive in clip space. They are clipped against the near (w > 0) and depth
+ * (-w <= z <= 0) planes, plus a wide guard band so window coordinates stay small, then
+ * mapped through the viewport and filled with edge functions at pixel centres. Each
+ * fragment gets perspective-correct attributes, up to three textures, the six-stage
+ * colour combiner, then the alpha, stencil and depth tests and blending or a logic op
+ * (3dbrew, "GPU/Internal Registers").
+ *
+ * Buffers are tiled like everything else on the GPU: 8x8 tiles, Z order inside a tile.
+ * Row 0 of a buffer or texture is the bottom (window y = 0, texture v = 0). */
+#include "pica.h"
+#include <math.h>
+#include <string.h>
+
+#define GUARD 4.0f          /* clip x and y at 4x the viewport */
+#define MAX_POLY 16
+
+static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static inline u8 to_u8(float v) { return (u8)(clampf(v, 0.0f, 1.0f) * 255.0f + 0.5f); }
+
+/* ───────────── clipping ───────────── */
+
+static float plane_dist(const pica_vertex *v, int plane) {
+    const float *p = &v->v[PV_POS];
+    switch (plane) {
+    case 0: return p[3] - 1e-5f;              /* w > 0 */
+    case 1: return -p[2];                     /* z <= 0 */
+    case 2: return p[2] + p[3];               /* z >= -w */
+    case 3: return GUARD * p[3] - p[0];
+    case 4: return GUARD * p[3] + p[0];
+    case 5: return GUARD * p[3] - p[1];
+    default: return GUARD * p[3] + p[1];
+    }
+}
+
+static int clip(pica_vertex *poly, int n) {
+    pica_vertex tmp[MAX_POLY];
+    for (int plane = 0; plane < 7 && n >= 3; plane++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const pica_vertex *a = &poly[i], *b = &poly[(i + 1) % n];
+            float da = plane_dist(a, plane), db = plane_dist(b, plane);
+            if (da >= 0 && m < MAX_POLY) tmp[m++] = *a;
+            if ((da >= 0) != (db >= 0) && m < MAX_POLY) {
+                float t = da / (da - db);
+                for (int k = 0; k < PV_COUNT; k++)
+                    tmp[m].v[k] = a->v[k] + (b->v[k] - a->v[k]) * t;
+                m++;
+            }
+        }
+        memcpy(poly, tmp, sizeof(pica_vertex) * (size_t)m);
+        n = m;
+    }
+    return n;
+}
+
+/* ───────────── buffers ───────────── */
+
+typedef struct {
+    u8 *color, *depth;
+    u32 w, h, cfmt, cbpp, dfmt, dbpp;
+} target;
+
+static u32 tile_off(u32 x, u32 y, u32 w) {
+    return ((y >> 3) * (w >> 3) + (x >> 3)) * 64 + pica_morton(x & 7, y & 7);
+}
+
+static const u32 depth_bytes[4] = {2, 0, 3, 4};
+
+static int get_target(n3ds *s, target *t) {
+    const u32 *r = s->pica->regs;
+    t->w = r[0x11E] & 0x7FF;
+    t->h = (r[0x11E] >> 12 & 0x3FF) + 1;
+    if (t->w < 8 || t->h < 8) return 0;
+    t->cfmt = r[0x117] >> 16 & 7;
+    if (t->cfmt > 4) return 0;
+    t->cbpp = pica_color_bytes(t->cfmt);
+    t->dfmt = r[0x116] & 3;
+    t->dbpp = depth_bytes[t->dfmt];
+    t->color = (r[0x112] | r[0x113]) & 0xF ? mem_phys(s, r[0x11D] << 3, t->w * t->h * t->cbpp) : NULL;
+    t->depth = t->dbpp && (r[0x114] | r[0x115]) & 3 ? mem_phys(s, r[0x11C] << 3, t->w * t->h * t->dbpp)
+                                                   : NULL;
+    return t->color || t->depth;
+}
+
+/* ───────────── textures ───────────── */
+
+static const u8 etc_mod[8][2] = {{2, 8}, {5, 17}, {9, 29}, {13, 42},
+                                 {18, 60}, {24, 80}, {33, 106}, {47, 183}};
+
+static void etc1_texel(u64 blk, u32 x, u32 y, u8 out[4]) {
+    u32 hi = (u32)(blk >> 32), lo = (u32)blk;
+    int diff = hi >> 1 & 1, flip = hi & 1;
+    int second = flip ? y >= 2 : x >= 2;
+    int base[3];
+    if (diff) {
+        for (int c = 0; c < 3; c++) {
+            int v = hi >> (27 - c * 8) & 0x1F;
+            if (second) {
+                int d = hi >> (24 - c * 8) & 7;
+                v += d >= 4 ? d - 8 : d;
+            }
+            v &= 0x1F;
+            base[c] = v << 3 | v >> 2;
+        }
+    } else {
+        for (int c = 0; c < 3; c++) {
+            int v = hi >> (28 - c * 8 - (second ? 4 : 0)) & 0xF;
+            base[c] = v * 17;
+        }
+    }
+    u32 table = hi >> (second ? 2 : 5) & 7;
+    u32 i = x * 4 + y;
+    u32 lsb = lo >> i & 1, msb = lo >> (i + 16) & 1;
+    int m = etc_mod[table][lsb];
+    if (msb) m = -m;
+    for (int c = 0; c < 3; c++) out[c] = (u8)clampi(base[c] + m, 0, 255);
+    out[3] = 255;
+}
+
+static u8 x4(u32 v) { return (u8)((v & 15) * 17); }
+static u8 x5(u32 v) { return (u8)((v & 31) << 3 | (v & 31) >> 2); }
+
+/* Texel (x, y) of a texture in format fmt, w pixels wide */
+static void texel(const u8 *base, u32 fmt, u32 x, u32 y, u32 w, u8 c[4]) {
+    if (fmt >= 12) {   /* ETC1 / ETC1A4: 4x4 blocks, four per 8x8 tile in Z order */
+        u32 tile = (y >> 3) * (w >> 3) + (x >> 3);
+        u32 sub = (x >> 2 & 1) | (y >> 2 & 1) << 1;
+        u32 bs = fmt == 13 ? 16 : 8;
+        const u8 *b = base + (tile * 4 + sub) * bs;
+        u64 alpha = ~0ull, blk;
+        if (fmt == 13) {
+            memcpy(&alpha, b, 8);
+            b += 8;
+        }
+        memcpy(&blk, b, 8);
+        etc1_texel(blk, x & 3, y & 3, c);
+        if (fmt == 13) c[3] = x4((u32)(alpha >> (((x & 3) * 4 + (y & 3)) * 4)));
+        return;
+    }
+    u32 i = tile_off(x, y, w);
+    const u8 *p;
+    u32 v;
+    switch (fmt) {
+    case 0: p = base + i * 4; c[0] = p[3], c[1] = p[2], c[2] = p[1], c[3] = p[0]; return;
+    case 1: p = base + i * 3; c[0] = p[2], c[1] = p[1], c[2] = p[0], c[3] = 255; return;
+    case 2: /* RGB5A1 */
+        p = base + i * 2, v = p[0] | p[1] << 8;
+        c[0] = x5(v >> 11), c[1] = x5(v >> 6), c[2] = x5(v >> 1), c[3] = v & 1 ? 255 : 0;
+        return;
+    case 3: /* RGB565 */
+        p = base + i * 2, v = p[0] | p[1] << 8;
+        c[0] = x5(v >> 11), c[1] = (u8)((v >> 5 & 63) << 2 | (v >> 5 & 63) >> 4), c[2] = x5(v);
+        c[3] = 255;
+        return;
+    case 4: /* RGBA4 */
+        p = base + i * 2, v = p[0] | p[1] << 8;
+        c[0] = x4(v >> 12), c[1] = x4(v >> 8), c[2] = x4(v >> 4), c[3] = x4(v);
+        return;
+    case 5: p = base + i * 2; c[0] = c[1] = c[2] = p[1], c[3] = p[0]; return;   /* IA8 */
+    case 6: p = base + i * 2; c[0] = p[1], c[1] = p[0], c[2] = 0, c[3] = 255; return;   /* HILO8 */
+    case 7: c[0] = c[1] = c[2] = base[i], c[3] = 255; return;   /* I8 */
+    case 8: c[0] = c[1] = c[2] = 0, c[3] = base[i]; return;     /* A8 */
+    case 9: v = base[i]; c[0] = c[1] = c[2] = x4(v >> 4), c[3] = x4(v); return;   /* IA4 */
+    case 10: v = base[i / 2] >> (i & 1 ? 4 : 0); c[0] = c[1] = c[2] = x4(v), c[3] = 255; return;
+    case 11: v = base[i / 2] >> (i & 1 ? 4 : 0); c[0] = c[1] = c[2] = 0, c[3] = x4(v); return;
+    }
+    c[0] = c[1] = c[2] = 0, c[3] = 255;
+}
+
+static const u32 texel_bits[14] = {32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8};
+
+typedef struct {
+    const u8 *data;
+    u32 w, h, fmt, wrap_s, wrap_t, linear, type;
+    u8 border[4];
+} texunit;
+
+static const u32 unit_base[3] = {0x081, 0x091, 0x099};
+static const u32 unit_fmt[3] = {0x08E, 0x096, 0x09E};
+
+static int get_texture(n3ds *s, int u, texunit *t, u32 face) {
+    const u32 *r = s->pica->regs;
+    u32 b = unit_base[u];
+    t->h = r[b + 1] & 0x7FF;
+    t->w = r[b + 1] >> 16 & 0x7FF;
+    u32 param = r[b + 2];
+    t->linear = param >> 1 & 1;
+    t->wrap_t = param >> 8 & 7;
+    t->wrap_s = param >> 12 & 7;
+    t->type = param >> 28 & 7;
+    t->fmt = r[unit_fmt[u]] & 0xF;
+    u32 c = r[b];
+    t->border[0] = (u8)c, t->border[1] = (u8)(c >> 8), t->border[2] = (u8)(c >> 16), t->border[3] = (u8)(c >> 24);
+    if (t->fmt > 13 || t->w < 8 || t->h < 8) return 0;
+    u32 addr = r[b + 4];
+    if (u == 0 && face) addr = (addr & ~0x3FFFFFu) | (r[0x085 + face] & 0x3FFFFF);
+    t->data = mem_phys(s, addr << 3, t->w * t->h * texel_bits[t->fmt] / 8);
+    return t->data != NULL;
+}
+
+/* Wraps texel coordinate i into [0, n); -1 means use the border colour */
+static int wrap(int i, int n, u32 mode) {
+    switch (mode) {
+    case 1: return i < 0 || i >= n ? -1 : i;                 /* clamp to border */
+    case 2: return ((i % n) + n) % n;                        /* repeat */
+    case 3: {                                                /* mirrored repeat */
+        int p = ((i % (2 * n)) + 2 * n) % (2 * n);
+        return p < n ? p : 2 * n - 1 - p;
+    }
+    }
+    return clampi(i, 0, n - 1);                              /* clamp to edge */
+}
+
+static void fetch(const texunit *t, int x, int y, u8 c[4]) {
+    x = wrap(x, (int)t->w, t->wrap_s);
+    y = wrap(y, (int)t->h, t->wrap_t);
+    if (x < 0 || y < 0) {
+        memcpy(c, t->border, 4);
+        return;
+    }
+    texel(t->data, t->fmt, (u32)x, (u32)y, t->w, c);
+}
+
+static void sample(const texunit *t, float u, float v, u8 out[4]) {
+    float fx = u * (float)t->w, fy = v * (float)t->h;
+    if (!t->linear) {
+        fetch(t, (int)floorf(fx), (int)floorf(fy), out);
+        return;
+    }
+    fx -= 0.5f, fy -= 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float ax = fx - (float)x0, ay = fy - (float)y0;
+    u8 c00[4], c10[4], c01[4], c11[4];
+    fetch(t, x0, y0, c00);
+    fetch(t, x0 + 1, y0, c10);
+    fetch(t, x0, y0 + 1, c01);
+    fetch(t, x0 + 1, y0 + 1, c11);
+    for (int k = 0; k < 4; k++) {
+        float top = c00[k] + (c10[k] - c00[k]) * ax, bot = c01[k] + (c11[k] - c01[k]) * ax;
+        out[k] = (u8)(top + (bot - top) * ay + 0.5f);
+    }
+}
+
+/* ───────────── colour combiner ───────────── */
+
+static const u32 stage_reg[6] = {0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8};
+
+typedef struct {
+    u8 primary[4], frag_pri[4], frag_sec[4], tex[4][4];
+} sources;
+
+static const u8 *pick(const sources *src, u32 sel, const u8 *prev, const u8 *buf, const u8 *konst) {
+    switch (sel) {
+    case 0: return src->primary;
+    case 1: return src->frag_pri;
+    case 2: return src->frag_sec;
+    case 3: case 4: case 5: case 6: return src->tex[sel - 3];
+    case 13: return buf;
+    case 14: return konst;
+    }
+    return prev;
+}
+
+static void rgb_operand(u32 op, const u8 *c, u8 o[3]) {
+    switch (op) {
+    case 0: o[0] = c[0], o[1] = c[1], o[2] = c[2]; return;
+    case 1: o[0] = 255 - c[0], o[1] = 255 - c[1], o[2] = 255 - c[2]; return;
+    case 2: o[0] = o[1] = o[2] = c[3]; return;
+    case 3: o[0] = o[1] = o[2] = 255 - c[3]; return;
+    case 4: o[0] = o[1] = o[2] = c[0]; return;
+    case 5: o[0] = o[1] = o[2] = 255 - c[0]; return;
+    case 8: o[0] = o[1] = o[2] = c[1]; return;
+    case 9: o[0] = o[1] = o[2] = 255 - c[1]; return;
+    case 12: o[0] = o[1] = o[2] = c[2]; return;
+    case 13: o[0] = o[1] = o[2] = 255 - c[2]; return;
+    }
+    o[0] = c[0], o[1] = c[1], o[2] = c[2];
+}
+
+static u8 alpha_operand(u32 op, const u8 *c) {
+    switch (op) {
+    case 0: return c[3];
+    case 1: return 255 - c[3];
+    case 2: return c[0];
+    case 3: return 255 - c[0];
+    case 4: return c[1];
+    case 5: return 255 - c[1];
+    case 6: return c[2];
+    case 7: return 255 - c[2];
+    }
+    return c[3];
+}
+
+static int combine(u32 op, int a, int b, int c) {
+    switch (op) {
+    case 0: return a;
+    case 1: return a * b / 255;
+    case 2: return a + b;
+    case 3: return a + b - 128;
+    case 4: return (a * c + b * (255 - c)) / 255;
+    case 5: return a - b;
+    case 8: return a * b / 255 + c;
+    case 9: return (a + b > 255 ? 255 : a + b) * c / 255;
+    }
+    return a;
+}
+
+static void combiners(n3ds_pica *p, const sources *src, u8 out[4]) {
+    const u32 *r = p->regs;
+    u8 prev[4] = {0, 0, 0, 0}, buf[4], next[4];
+    u32 bc = r[0x0FD];
+    buf[0] = (u8)bc, buf[1] = (u8)(bc >> 8), buf[2] = (u8)(bc >> 16), buf[3] = (u8)(bc >> 24);
+    memcpy(next, buf, 4);
+    u32 upd = r[0x0E0];
+    for (int i = 0; i < 6; i++) {
+        const u32 *st = &r[stage_reg[i]];
+        u32 srcs = st[0], ops = st[1], fn = st[2], kc = st[3], scale = st[4];
+        u8 konst[4] = {(u8)kc, (u8)(kc >> 8), (u8)(kc >> 16), (u8)(kc >> 24)};
+        u8 res[4];
+        u8 rgb[3][3], al[3];
+        for (int k = 0; k < 3; k++) {
+            rgb_operand(ops >> (k * 4) & 0xF, pick(src, srcs >> (k * 4) & 0xF, prev, buf, konst), rgb[k]);
+            al[k] = alpha_operand(ops >> (12 + k * 4) & 7,
+                                  pick(src, srcs >> (16 + k * 4) & 0xF, prev, buf, konst));
+        }
+        u32 op = fn & 0xF, sc = 1u << (scale & 3);
+        if (op == 6 || op == 7) {   /* DOT3_RGB, DOT3_RGBA */
+            int d = 0;
+            for (int k = 0; k < 3; k++) d += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
+            d = clampi(d / 255, 0, 255);
+            res[0] = res[1] = res[2] = (u8)clampi(d * (int)sc, 0, 255);
+            if (op == 7) res[3] = (u8)d;
+        } else {
+            for (int k = 0; k < 3; k++)
+                res[k] = (u8)clampi(clampi(combine(op, rgb[0][k], rgb[1][k], rgb[2][k]), 0, 255) * (int)sc, 0, 255);
+        }
+        u32 aop = fn >> 16 & 0xF, asc = 1u << (scale >> 16 & 3);
+        if (op != 7) {
+            if (aop == 6 || aop == 7) {
+                int d = 0;
+                for (int k = 0; k < 3; k++) d += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
+                res[3] = (u8)clampi(d / 255, 0, 255);
+            } else {
+                res[3] = (u8)clampi(clampi(combine(aop, al[0], al[1], al[2]), 0, 255) * (int)asc, 0, 255);
+            }
+        }
+        /* the buffer a stage reads was written two stages earlier */
+        memcpy(buf, next, 4);
+        if (i < 4) {
+            if (upd >> (8 + i) & 1) memcpy(next, res, 3);
+            if (upd >> (12 + i) & 1) next[3] = res[3];
+        }
+        memcpy(prev, res, 4);
+    }
+    memcpy(out, prev, 4);
+}
+
+/* ───────────── fragment operations ───────────── */
+
+static int test(u32 fn, u32 a, u32 b) {
+    switch (fn & 7) {
+    case 0: return 0;
+    case 1: return 1;
+    case 2: return a == b;
+    case 3: return a != b;
+    case 4: return a < b;
+    case 5: return a <= b;
+    case 6: return a > b;
+    }
+    return a >= b;
+}
+
+static u8 stencil_op(u32 op, u8 old, u8 ref) {
+    switch (op & 7) {
+    case 1: return 0;
+    case 2: return ref;
+    case 3: return old == 255 ? 255 : old + 1;
+    case 4: return old ? old - 1 : 0;
+    case 5: return (u8)~old;
+    case 6: return (u8)(old + 1);
+    case 7: return (u8)(old - 1);
+    }
+    return old;
+}
+
+static int factor(u32 f, int k, const u8 *src, const u8 *dst, const u8 *kc) {
+    switch (f) {
+    case 0: return 0;
+    case 1: return 255;
+    case 2: return src[k];
+    case 3: return 255 - src[k];
+    case 4: return dst[k];
+    case 5: return 255 - dst[k];
+    case 6: return src[3];
+    case 7: return 255 - src[3];
+    case 8: return dst[3];
+    case 9: return 255 - dst[3];
+    case 10: return kc[k];
+    case 11: return 255 - kc[k];
+    case 12: return kc[3];
+    case 13: return 255 - kc[3];
+    case 14: if (k == 3) return 255; return src[3] < 255 - dst[3] ? src[3] : 255 - dst[3];
+    }
+    return 255;
+}
+
+static int equation(u32 eq, int s, int d, int sv, int dv) {
+    switch (eq & 7) {
+    case 1: return (s * sv - d * dv) / 255;
+    case 2: return (d * dv - s * sv) / 255;
+    case 3: return sv < dv ? sv : dv;
+    case 4: return sv > dv ? sv : dv;
+    }
+    return (s * sv + d * dv) / 255;
+}
+
+static u8 logic(u32 op, u8 s, u8 d) {
+    switch (op & 0xF) {
+    case 0: return 0;
+    case 1: return s & d;
+    case 2: return s & (u8)~d;
+    case 3: return s;
+    case 4: return 255;
+    case 5: return (u8)~s;
+    case 6: return d;
+    case 7: return (u8)~d;
+    case 8: return (u8)~(s & d);
+    case 9: return s | d;
+    case 10: return (u8)~(s | d);
+    case 11: return s ^ d;
+    case 12: return (u8)~(s ^ d);
+    case 13: return (u8)~s & d;
+    case 14: return s | (u8)~d;
+    }
+    return (u8)~s | d;
+}
+
+/* Writes one fragment through the tests to the target */
+static void fragment(n3ds_pica *p, const target *t, u32 x, u32 y, float depth, const u8 col[4]) {
+    const u32 *r = p->regs;
+    u32 at = r[0x104];
+    if (at & 1 && !test(at >> 4, col[3], at >> 8 & 0xFF)) return;
+
+    u32 off = tile_off(x, y, t->w);
+    u8 *dp = t->depth ? t->depth + off * t->dbpp : NULL;
+    u32 dmax = t->dfmt == 0 ? 0xFFFF : 0xFFFFFF;
+    u32 z = (u32)(clampf(depth, 0.0f, 1.0f) * (float)dmax);
+    u32 old_z = 0;
+    u8 sten = 0;
+    if (dp) {
+        if (t->dfmt == 0) old_z = dp[0] | dp[1] << 8;
+        else old_z = dp[0] | dp[1] << 8 | (u32)dp[2] << 16;
+        if (t->dfmt == 3) sten = dp[3];
+    }
+    u32 sc = r[0x105], sop = r[0x106];
+    int stencil_on = sc & 1 && dp && t->dfmt == 3;
+    u8 sref = (u8)(sc >> 16), smask = (u8)(sc >> 24), swmask = (u8)(sc >> 8);
+    if (stencil_on && !test(sc >> 4, (u32)(sref & smask), (u32)(sten & smask))) {
+        u8 ns = stencil_op(sop, sten, sref);
+        dp[3] = (u8)((sten & ~swmask) | (ns & swmask));
+        return;
+    }
+    u32 dm = r[0x107];
+    int zpass = 1;
+    if (dm & 1 && dp) zpass = test(dm >> 4, z, old_z);
+    if (stencil_on) {
+        u8 ns = stencil_op(zpass ? sop >> 8 : sop >> 4, sten, sref);
+        dp[3] = (u8)((sten & ~swmask) | (ns & swmask));
+    }
+    if (!zpass) return;
+    if (dp && dm >> 12 & 1 && r[0x115] & 2) {
+        dp[0] = (u8)z, dp[1] = (u8)(z >> 8);
+        if (t->dfmt != 0) dp[2] = (u8)(z >> 16);
+    }
+    if (!t->color || !(dm >> 8 & 0xF)) return;
+    u8 *cp = t->color + off * t->cbpp;
+    u8 dst[4], out[4];
+    pica_decode_color(t->cfmt, cp, dst);
+    if (r[0x100] >> 8 & 1) {   /* blending */
+        u32 b = r[0x101], kc = r[0x103];
+        u8 konst[4] = {(u8)kc, (u8)(kc >> 8), (u8)(kc >> 16), (u8)(kc >> 24)};
+        for (int k = 0; k < 4; k++) {
+            u32 eq = k < 3 ? b & 7 : b >> 8 & 7;
+            u32 sf = k < 3 ? b >> 16 & 0xF : b >> 24 & 0xF, df = k < 3 ? b >> 20 & 0xF : b >> 28 & 0xF;
+            int s = factor(sf, k, col, dst, konst), d = factor(df, k, col, dst, konst);
+            out[k] = (u8)clampi(equation(eq, s, d, col[k], dst[k]), 0, 255);
+        }
+    } else {
+        for (int k = 0; k < 4; k++) out[k] = logic(r[0x102], col[k], dst[k]);
+    }
+    for (int k = 0; k < 4; k++)
+        if (!(dm >> (8 + k) & 1)) out[k] = dst[k];
+    pica_encode_color(t->cfmt, cp, out);
+}
+
+/* ───────────── triangles ───────────── */
+
+typedef struct {
+    float x, y;               /* window position in pixels */
+    float depth;              /* z/w, already through the depth map, for z-buffering */
+    float rw;                 /* 1/w */
+    float zc;                 /* clip z / w (for w-buffering, perspective-interpolated) */
+    float a[PV_COUNT];        /* attributes / w */
+} wv;
+
+static void to_window(n3ds_pica *p, const pica_vertex *v, wv *o) {
+    const u32 *r = p->regs;
+    float w = v->v[PV_POS + 3];
+    float rw = 1.0f / w;
+    float hw = pica_f24(r[0x041]), hh = pica_f24(r[0x043]);
+    s32 ox = (s32)(r[0x068] << 22) >> 22, oy = (s32)(r[0x068] >> 16 << 22) >> 22;
+    o->x = (v->v[PV_POS] * rw + 1.0f) * hw + (float)ox;
+    o->y = (v->v[PV_POS + 1] * rw + 1.0f) * hh + (float)oy;
+    float scale = pica_f24(r[0x04D]), offset = pica_f24(r[0x04E]);
+    o->depth = v->v[PV_POS + 2] * rw * scale + offset;
+    o->zc = v->v[PV_POS + 2] * rw;
+    o->rw = rw;
+    for (int k = 0; k < PV_COUNT; k++) o->a[k] = v->v[k] * rw;
+}
+
+static void raster(n3ds *s, const target *t, const wv *v0, const wv *v1, const wv *v2) {
+    n3ds_pica *p = s->pica;
+    const u32 *r = p->regs;
+    /* 4 bits of sub-pixel precision */
+    s64 x0 = (s64)lrintf(v0->x * 16), y0 = (s64)lrintf(v0->y * 16);
+    s64 x1 = (s64)lrintf(v1->x * 16), y1 = (s64)lrintf(v1->y * 16);
+    s64 x2 = (s64)lrintf(v2->x * 16), y2 = (s64)lrintf(v2->y * 16);
+    s64 area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (!area) return;
+    u32 cull = r[0x040] & 3;
+    if ((cull == 1 && area > 0) || (cull == 2 && area < 0)) return;
+    if (area < 0) {   /* make the winding positive */
+        const wv *tv = v1; v1 = v2; v2 = tv;
+        s64 t0 = x1; x1 = x2; x2 = t0;
+        t0 = y1; y1 = y2; y2 = t0;
+        area = -area;
+    }
+    s64 minx = x0 < x1 ? x0 : x1, maxx = x0 > x1 ? x0 : x1;
+    s64 miny = y0 < y1 ? y0 : y1, maxy = y0 > y1 ? y0 : y1;
+    if (x2 < minx) minx = x2;
+    if (x2 > maxx) maxx = x2;
+    if (y2 < miny) miny = y2;
+    if (y2 > maxy) maxy = y2;
+    int bx0 = (int)(minx >> 4), bx1 = (int)((maxx + 15) >> 4), by0 = (int)(miny >> 4), by1 = (int)((maxy + 15) >> 4);
+    bx0 = clampi(bx0, 0, (int)t->w - 1), bx1 = clampi(bx1, 0, (int)t->w - 1);
+    by0 = clampi(by0, 0, (int)t->h - 1), by1 = clampi(by1, 0, (int)t->h - 1);
+    u32 scm = r[0x065] & 3;
+    int sx0 = (int)(r[0x066] & 0x3FF), sy0 = (int)(r[0x066] >> 16 & 0x3FF);
+    int sx1 = (int)(r[0x067] & 0x3FF), sy1 = (int)(r[0x067] >> 16 & 0x3FF);
+    if (scm == 3) {
+        if (bx0 < sx0) bx0 = sx0;
+        if (by0 < sy0) by0 = sy0;
+        if (bx1 > sx1) bx1 = sx1;
+        if (by1 > sy1) by1 = sy1;
+    }
+
+    /* top-left rule: pixels exactly on a right or bottom edge belong to the neighbour */
+    s64 bias0 = ((y2 - y1) > 0 || ((y2 - y1) == 0 && (x2 - x1) < 0)) ? 0 : -1;
+    s64 bias1 = ((y0 - y2) > 0 || ((y0 - y2) == 0 && (x0 - x2) < 0)) ? 0 : -1;
+    s64 bias2 = ((y1 - y0) > 0 || ((y1 - y0) == 0 && (x1 - x0) < 0)) ? 0 : -1;
+
+    u32 texcfg = r[0x080];
+    texunit tex[3];
+    int have[3] = {0, 0, 0};
+    for (int u = 0; u < 3; u++)
+        if (texcfg >> u & 1) have[u] = get_texture(s, u, &tex[u], 0);
+    int wbuf = !(r[0x06D] & 1);
+    float dscale = pica_f24(r[0x04D]), doff = pica_f24(r[0x04E]);
+    float inv_area = 1.0f / (float)area;
+
+    for (int py = by0; py <= by1; py++) {
+        s64 cy = (s64)py * 16 + 8;
+        for (int px = bx0; px <= bx1; px++) {
+            s64 cx = (s64)px * 16 + 8;
+            s64 e0 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1) + bias0;
+            s64 e1 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2) + bias1;
+            s64 e2 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0) + bias2;
+            if ((e0 | e1 | e2) < 0) continue;
+            if (scm == 1 && px >= sx0 && px <= sx1 && py >= sy0 && py <= sy1) continue;
+            float l0 = (float)(e0 - bias0) * inv_area, l1 = (float)(e1 - bias1) * inv_area;
+            float l2 = 1.0f - l0 - l1;
+            float rw = l0 * v0->rw + l1 * v1->rw + l2 * v2->rw;
+            if (rw == 0) continue;
+            float w = 1.0f / rw;
+            float at[PV_COUNT];
+            for (int k = PV_COLOR; k < PV_COUNT; k++)
+                at[k] = (l0 * v0->a[k] + l1 * v1->a[k] + l2 * v2->a[k]) * w;
+            float depth;
+            if (wbuf) depth = (l0 * v0->a[PV_POS + 2] + l1 * v1->a[PV_POS + 2] + l2 * v2->a[PV_POS + 2]) * w * dscale + doff;
+            else depth = l0 * v0->depth + l1 * v1->depth + l2 * v2->depth;
+
+            sources src;
+            for (int k = 0; k < 4; k++) src.primary[k] = to_u8(at[PV_COLOR + k]);
+            /* fragment lighting comes later: lit surfaces show their vertex colour */
+            memset(src.frag_pri, 255, 4);
+            memset(src.frag_sec, 0, 4);
+            memset(src.tex, 0, sizeof src.tex);
+            for (int u = 0; u < 3; u++) {
+                if (!have[u]) continue;
+                float tu, tv;
+                if (u == 0) {
+                    tu = at[PV_TC0], tv = at[PV_TC0 + 1];
+                    if (tex[0].type == 3 && at[PV_TC0W] != 0) tu /= at[PV_TC0W], tv /= at[PV_TC0W];
+                } else if (u == 1 || texcfg >> 13 & 1) {
+                    tu = at[PV_TC1], tv = at[PV_TC1 + 1];
+                } else {
+                    tu = at[PV_TC2], tv = at[PV_TC2 + 1];
+                }
+                sample(&tex[u], tu, tv, src.tex[u]);
+            }
+            u8 col[4];
+            combiners(p, &src, col);
+            fragment(p, t, (u32)px, (u32)py, depth, col);
+        }
+    }
+}
+
+void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c) {
+    n3ds_pica *p = s->pica;
+    target t;
+    if (!get_target(s, &t)) return;
+    pica_vertex poly[MAX_POLY] = {*a, *b, *c};
+    int n = 3;
+    int inside = 1;
+    for (int plane = 0; plane < 7 && inside; plane++)
+        for (int i = 0; i < 3; i++)
+            if (plane_dist(&poly[i], plane) < 0) inside = 0;
+    if (!inside) n = clip(poly, n);
+    if (n < 3) return;
+    wv w[MAX_POLY];
+    for (int i = 0; i < n; i++) to_window(p, &poly[i], &w[i]);
+    for (int i = 1; i + 1 < n; i++) raster(s, &t, &w[0], &w[i], &w[i + 1]);
+}

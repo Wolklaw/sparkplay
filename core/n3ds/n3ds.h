@@ -256,6 +256,7 @@ struct n3ds {
     n3ds_hid hid;
     n3ds_dsp audio;               /* dsp::DSP state; s->dsp is its memory */
     n3ds_cfg cfg;
+    struct n3ds_pica *pica;       /* the GPU (pica.h) */
 
     char service_names[64][12];   /* services the game opened; session -> name */
     int service_count;
@@ -343,6 +344,16 @@ void hid_update(n3ds *s);   /* end of a frame: the input the frontend set, to th
 void dsp_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_update(n3ds *s);   /* end of a frame: the audio frames that went by */
 void cfg_service(n3ds *s, n3ds_obj *session, u32 *cmd);
+
+/* The GPU (pica*.c) */
+int pica_init(n3ds *s);
+void pica_free(n3ds *s);
+void pica_run_list(n3ds *s, u32 va, u32 size);             /* a command list in the game's memory */
+void pica_display_transfer(n3ds *s, const u32 *cmd);       /* GX command 3 */
+void pica_texture_copy(n3ds *s, const u32 *cmd);           /* GX command 4 */
+/* The picture on a screen (0 = top 400x240, 1 = bottom 320x240) as RGB rows from the top
+ * left; 0 if nothing is shown there yet */
+int n3ds_screen(n3ds *s, int screen, u8 *rgb);
 
 /* Copies between the game's memory and the host, page by page; returns bytes copied
  * (short if the game's buffer runs into unmapped memory) */

@@ -2,11 +2,15 @@
  * printing the kernel's log: which system calls and services the game reached and
  * where it stopped.
  *
- *   build/n3ds_boot game.3ds [frames] [-t]      (-t logs every system call and request)
+ *   build/n3ds_boot game.3ds [frames] [-t] [-s prefix]
+ *
+ * -t logs every system call and request; -s writes both screens at the end to
+ * prefix-top.png and prefix-bottom.png.
  *
  * Exits 0 if it ran every frame, 1 if the game halted. */
 #define _FILE_OFFSET_BITS 64
 #include "n3ds/n3ds.h"
+#include "n3ds/pica.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +24,87 @@ static int read_file(void *user, u64 off, void *buf, u32 len) {
 
 static n3ds *g_s;
 
+/* ───────────── a small PNG writer (stored deflate blocks, no compression) ───────────── */
+
+static u32 crc_table[256];
+
+static u32 crc(u32 c, const u8 *p, size_t n) {
+    if (!crc_table[1])
+        for (u32 i = 0; i < 256; i++) {
+            u32 v = i;
+            for (int k = 0; k < 8; k++) v = v & 1 ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+            crc_table[i] = v;
+        }
+    c = ~c;
+    while (n--) c = crc_table[(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
+
+static void be32(u8 *p, u32 v) { p[0] = (u8)(v >> 24), p[1] = (u8)(v >> 16), p[2] = (u8)(v >> 8), p[3] = (u8)v; }
+
+static void chunk(FILE *f, const char *type, const u8 *data, u32 len) {
+    u8 h[8];
+    be32(h, len);
+    memcpy(h + 4, type, 4);
+    fwrite(h, 1, 8, f);
+    if (len) fwrite(data, 1, len, f);
+    u32 c = crc(crc(0, (const u8 *)type, 4), data, len);
+    be32(h, c);
+    fwrite(h, 1, 4, f);
+}
+
+static int write_png(const char *path, const u8 *rgb, u32 w, u32 h) {
+    u32 row = w * 3 + 1, raw = row * h;
+    u32 blocks = (raw + 65534) / 65535;
+    u32 zlen = 2 + blocks * 5 + raw + 4;
+    u8 *z = malloc(zlen), *img = malloc(raw);
+    if (!z || !img) { free(z); free(img); return -1; }
+    for (u32 y = 0; y < h; y++) {
+        img[y * row] = 0;
+        memcpy(img + y * row + 1, rgb + (size_t)y * w * 3, w * 3);
+    }
+    u32 o = 0, a = 1, b = 0;
+    z[o++] = 0x78, z[o++] = 0x01;
+    for (u32 i = 0; i < raw; i += 65535) {
+        u32 n = raw - i < 65535 ? raw - i : 65535;
+        z[o++] = i + n == raw;
+        z[o++] = (u8)n, z[o++] = (u8)(n >> 8), z[o++] = (u8)~n, z[o++] = (u8)(~n >> 8);
+        memcpy(z + o, img + i, n);
+        o += n;
+    }
+    for (u32 i = 0; i < raw; i++) a = (a + img[i]) % 65521, b = (b + a) % 65521;
+    be32(z + o, b << 16 | a);
+    o += 4;
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(z); free(img); return -1; }
+    fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
+    u8 ihdr[13];
+    be32(ihdr, w), be32(ihdr + 4, h);
+    ihdr[8] = 8, ihdr[9] = 2, ihdr[10] = ihdr[11] = ihdr[12] = 0;
+    chunk(f, "IHDR", ihdr, 13);
+    chunk(f, "IDAT", z, o);
+    chunk(f, "IEND", NULL, 0);
+    fclose(f);
+    free(z);
+    free(img);
+    return 0;
+}
+
+static void save_screens(n3ds *s, const char *prefix) {
+    static u8 rgb[400 * 240 * 3];
+    static const char *name[2] = {"top", "bottom"};
+    for (int scr = 0; scr < 2; scr++) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s-%s.png", prefix, name[scr]);
+        if (!n3ds_screen(s, scr, rgb)) {
+            printf("%s screen: nothing shown\n", name[scr]);
+            continue;
+        }
+        if (write_png(path, rgb, scr ? 320 : 400, 240)) perror(path);
+        else printf("%s screen: %s\n", name[scr], path);
+    }
+}
+
 static void print_line(void *user, const char *line) {
     printf("[%6llu] %s\n", (unsigned long long)g_s->frames, line);
 }
@@ -28,10 +113,12 @@ int main(int argc, char **argv) {
     const char *path = NULL;
     long frames = 60;
     int trace = 0;
+    const char *shot = NULL;
     u32 dump_at[8], dump_len[8];
     int ndump = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) trace = 1;
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "-m") && i + 1 < argc && ndump < 8) {
             /* -m address:length: print that memory at the end */
             char *end;
@@ -42,7 +129,7 @@ int main(int argc, char **argv) {
         else frames = strtol(argv[i], NULL, 0);
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-m hexaddr:hexlen]...\n");
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-m hexaddr:hexlen]...\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -76,6 +163,9 @@ int main(int argc, char **argv) {
            (unsigned long long)s->frames, (unsigned long long)s->cpu.ticks,
            100.0 * (double)s->idle / (double)(n3ds_now(s) ? n3ds_now(s) : 1), threads,
            s->app_used / 1024, secs);
+    printf("gpu: %llu draws, %llu triangles\n", (unsigned long long)s->pica->draws,
+           (unsigned long long)s->pica->triangles);
+    if (shot) save_screens(s, shot);
     for (int i = 0; i < N3DS_MAX_THREADS; i++) {
         n3ds_thread *t = &s->threads[i];
         static const char *st[] = {"free", "ready", "wait", "arbiter", "sleep", "dead"};

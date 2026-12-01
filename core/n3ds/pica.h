@@ -1,0 +1,88 @@
+/* Spark Play 3DS core: the PICA200 GPU, internal header.
+ *
+ * Games drive the GPU with command lists: pairs of (value, header) words that write its
+ * internal registers (3dbrew, "GPU/Internal Registers"). A few registers start work when
+ * written: drawing, uploading shader code and constants, jumping to another list. We run
+ * it all in software: the vertex shader in an interpreter, then a rasterizer that does
+ * texturing, the colour combiners and the framebuffer tests. */
+#ifndef N3DS_PICA_H
+#define N3DS_PICA_H
+
+#include "n3ds.h"
+
+#define PICA_REGS 0x300
+
+/* One shader unit's memory: the vertex shader and the geometry shader each have one */
+typedef struct {
+    float f[96][4];               /* float constants c0-c95, as x, y, z, w */
+    u32 code[4096];
+    u32 desc[128];                /* operand descriptors */
+    u32 fidx;                     /* float constant upload: next index, 32-bit mode */
+    int f32;
+    u32 fbuf[4];
+    int fn;
+    u32 cidx, didx;               /* code and descriptor upload positions */
+} pica_shader;
+
+/* What the vertex shader hands the rasterizer, by meaning (SH_OUTMAP semantics) */
+enum {
+    PV_POS = 0,                   /* x y z w */
+    PV_QUAT = 4,                  /* normal quaternion x y z w */
+    PV_COLOR = 8,                 /* r g b a */
+    PV_TC0 = 12,                  /* u v */
+    PV_TC1 = 14,
+    PV_TC0W = 16,
+    PV_VIEW = 18,                 /* x y z (17 is unused) */
+    PV_TC2 = 22,                  /* u v */
+    PV_COUNT = 24,
+};
+
+typedef struct {
+    float v[PV_COUNT];
+} pica_vertex;
+
+/* A pixel the shader inputs became, in window coordinates, with 1/w for perspective */
+typedef struct {
+    float x, y, z, rw;            /* z = depth 0..1, rw = 1/w */
+    float a[PV_COUNT];            /* attributes divided by w */
+} pica_wvert;
+
+typedef struct n3ds_pica {
+    u32 regs[PICA_REGS];
+    pica_shader vs, gs;
+
+    float fixed[16][4];           /* fixed (default) attribute values */
+    u32 attr_buf[3];              /* FIXEDATTRIB_DATA words so far */
+    int attr_n;
+    float imm[16][4];             /* immediate mode: the vertex being sent */
+    int imm_attr;
+
+    pica_vertex strip[2];         /* primitive assembly between vertices */
+    int nstrip, strip_odd;
+
+    u32 light_lut[24][256];
+    u32 fog_lut[128];
+    u32 proc_lut[8][256];
+
+    u64 draws, triangles;         /* counters for the test tools */
+} n3ds_pica;
+
+/* pica.c */
+float pica_f24(u32 v);
+void pica_vertex_out(n3ds *s, const pica_vertex *v);   /* primitive assembly */
+
+/* pica_shader.c: runs the vertex shader on inputs v[16], fills out[16] */
+void pica_run_vs(n3ds_pica *p, float in[16][4], float out[16][4]);
+
+/* pica_raster.c */
+void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c);
+
+/* pica_xfer.c: colour formats shared with display transfers */
+void pica_decode_color(u32 fmt, const u8 *p, u8 rgba[4]);
+void pica_encode_color(u32 fmt, u8 *p, const u8 rgba[4]);
+u32 pica_color_bytes(u32 fmt);
+static inline u32 pica_morton(u32 x, u32 y) {
+    return (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
+}
+
+#endif

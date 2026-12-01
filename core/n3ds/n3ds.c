@@ -75,7 +75,7 @@ n3ds *n3ds_create(n3ds_read_fn read, void *user, u64 file_size, char *err, size_
         free(s);
         return NULL;
     }
-    if (mem_init(s) || mem_load_code(s)) {
+    if (mem_init(s) || mem_load_code(s) || pica_init(s)) {
         snprintf(err, errlen, "Not enough memory to start the game.");
         n3ds_destroy(s);
         return NULL;
@@ -102,6 +102,7 @@ void n3ds_destroy(n3ds *s) {
     if (!s) return;
     if (s->has_romfs) n3ds_romfs_close(&s->romfs);
     fs_free(s);
+    pica_free(s);
     mem_free(s);
     n3ds_title_free(&s->title);
     free(s);

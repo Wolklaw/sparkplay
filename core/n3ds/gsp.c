@@ -138,7 +138,8 @@ static void run_command(n3ds *s, const u32 *c) {
         interrupt_later(s, IRQ_DMA);
         return;
     }
-    case 0x01:   /* SubmitGpuCommandList: drawing comes with the GPU */
+    case 0x01:   /* SubmitGpuCommandList: address, size in bytes */
+        pica_run_list(s, c[1], c[2]);
         interrupt_later(s, IRQ_P3D);
         return;
     case 0x02:   /* MemoryFill: two buffers */
@@ -148,7 +149,11 @@ static void run_command(n3ds *s, const u32 *c) {
         if (c[4]) interrupt_later(s, IRQ_PSC1);
         return;
     case 0x03:   /* DisplayTransfer */
+        pica_display_transfer(s, c);
+        interrupt_later(s, IRQ_PPF);
+        return;
     case 0x04:   /* TextureCopy */
+        pica_texture_copy(s, c);
         interrupt_later(s, IRQ_PPF);
         return;
     case 0x05:   /* FlushCacheRegions */
