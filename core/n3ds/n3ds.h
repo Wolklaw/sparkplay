@@ -161,7 +161,19 @@ enum {
     N3DS_KEY_A = 1 << 0, N3DS_KEY_B = 1 << 1, N3DS_KEY_SELECT = 1 << 2, N3DS_KEY_START = 1 << 3,
     N3DS_KEY_RIGHT = 1 << 4, N3DS_KEY_LEFT = 1 << 5, N3DS_KEY_UP = 1 << 6, N3DS_KEY_DOWN = 1 << 7,
     N3DS_KEY_R = 1 << 8, N3DS_KEY_L = 1 << 9, N3DS_KEY_X = 1 << 10, N3DS_KEY_Y = 1 << 11,
+    N3DS_KEY_ZL = 1 << 14, N3DS_KEY_ZR = 1 << 15,   /* New 3DS, through ir:rst */
 };
+
+/* ir:USER with a Circle Pad Pro on the other end: the New 3DS answers for the one it has
+ * built in (its C-stick, ZL and ZR) */
+typedef struct {
+    u16 shm;                      /* the game's block, held with a ref; 0 = not set up */
+    u8 status;                    /* 0 = not connected, 2 = connected */
+    u8 streaming;                 /* sending input every period */
+    u32 recv_size, capacity;      /* receive area: packet infos, then the data ring */
+    u32 begin, count, write_off;  /* oldest packet, packets waiting, next data offset */
+    u64 period, next_due;         /* ticks */
+} n3ds_ircpp;
 
 /* HID: buttons, circle pad, touch screen and motion, through a shared page */
 typedef struct {
@@ -171,7 +183,11 @@ typedef struct {
     s16 circle_x, circle_y;       /* -156..156 */
     u16 touch_x, touch_y;
     u8 touching;
-    u16 ir_events[3];             /* ir:USER receive, send, connection status: never fire */
+    u16 ir_events[3];             /* ir:USER receive, send, connection status */
+    n3ds_ircpp cpp;
+    s16 cstick_x, cstick_y;       /* New 3DS C-stick, -156..156 */
+    u16 rst_shm, rst_event;       /* ir:rst: ZL, ZR and the C-stick */
+    u32 rst_last;
 } n3ds_hid;
 
 /* dsp::DSP: the audio processor. Its firmware isn't run: dsp.c does what the audio
@@ -434,6 +450,8 @@ int kernel_new_event(n3ds *s, int reset);  /* an event object only the system ho
 int kernel_new_shmem(n3ds *s, u32 size, u32 other_perm);   /* system memory block, -1 = full */
 u32 kernel_free_area(n3ds *s, u32 lo, u32 hi, u32 size);   /* first free range in [lo, hi), 0 = none */
 int kernel_obj_index(n3ds *s, u32 handle, int type);       /* -1 = not that kind of handle */
+/* Reads (write 0) or writes len bytes at off in a shared memory block; 0 = out of range */
+int kernel_shm_io(n3ds *s, n3ds_obj *o, u32 off, void *buf, u32 len, int write);
 
 /* IPC header: command, normal words, translate words */
 #define IPC_HDR(cmd, normal, translate) ((u32)(cmd) << 16 | (u32)(normal) << 6 | (u32)(translate))
@@ -460,6 +478,7 @@ void gsp_vblank(n3ds *s);   /* end of a frame: both screens' vblank interrupts *
 void hid_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void hid_update(n3ds *s);   /* end of a frame: the input the frontend set, to the game */
 void ir_service(n3ds *s, n3ds_obj *session, u32 *cmd);
+void irrst_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_service(n3ds *s, n3ds_obj *session, u32 *cmd);
 void dsp_run_due(n3ds *s, u64 now);   /* audio frames that are due */
 u64 dsp_next_event(const n3ds *s);

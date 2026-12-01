@@ -38,6 +38,20 @@ static void remove_timer(n3ds *s, int obj) {
         }
 }
 
+/* Reads or writes len bytes at off in a shared memory block; 0 if out of range */
+int kernel_shm_io(n3ds *s, n3ds_obj *o, u32 off, void *buf, u32 len, int write) {
+    if (!o || off > o->u.shm.size || len > o->u.shm.size - off) return 0;
+    if (o->u.shm.app_va) {
+        u32 va = o->u.shm.app_va + off;
+        return (write ? mem_copy_out(s, va, buf, len) : mem_copy_in(s, buf, va, len)) == len;
+    }
+    u8 *h = mem_phys(s, o->u.shm.paddr + off, len);
+    if (!h) return 0;
+    if (write) memcpy(h, buf, len);
+    else memcpy(buf, h, len);
+    return 1;
+}
+
 void kernel_obj_put(n3ds *s, int obj) {
     n3ds_obj *o = &s->objs[obj];
     if (!o->refs || --o->refs) return;

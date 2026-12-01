@@ -58,7 +58,9 @@ static void block(n3ds *s, u32 blk, u8 *out, u32 size) {
     case 0x000D0000:   /* accepted EULA version: the newest */
         if (size >= 2) out[0] = out[1] = 0x7F;
         return;
-    case 0x000F0004:   /* system model: old 3DS */
+    case 0x000F0004:   /* system model: New 3DS */
+        if (size >= 1) out[0] = 2;
+        return;
     case 0x00030001:   /* user time offset */
     case 0x000C0000:   /* parental controls: none */
     case 0x000C0001:
@@ -104,9 +106,9 @@ void cfg_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         reply(cmd, id, 2, 0, R_OK);
         cmd[2] = s->cfg.country == COUNTRY_CANADA || s->cfg.country == COUNTRY_USA;
         return;
-    case 0x0005:   /* GetSystemModel: old 3DS */
+    case 0x0005:   /* GetSystemModel: New 3DS */
         reply(cmd, id, 2, 0, R_OK);
-        cmd[2] = 0;
+        cmd[2] = 2;
         return;
     case 0x0006:   /* GetModelNintendo2DS: 1 = not a 2DS */
         reply(cmd, id, 2, 0, R_OK);

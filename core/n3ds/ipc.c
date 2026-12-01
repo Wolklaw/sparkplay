@@ -28,6 +28,7 @@ static const struct {
     {"hid:USER", hid_service},
     {"hid:SPVR", hid_service},
     {"ir:USER", ir_service},
+    {"ir:rst", irrst_service},
     {"dsp::DSP", dsp_service},
     {"cfg:u", cfg_service},
     {"cfg:s", cfg_service},

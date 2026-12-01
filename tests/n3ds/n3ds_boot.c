@@ -7,7 +7,8 @@
  *
  * -t logs every system call and request; -s writes both screens at the end to
  * prefix-top.png and prefix-bottom.png; -k holds buttons for 10 frames from the
- * given frame, for example -k 600:start or -k 900:a+up; -T touches the bottom
+ * given frame, for example -k 600:start or -k 900:a+up (also zl, zr and the C-stick:
+ * cright, cleft, cup, cdown); -T touches the bottom
  * screen for 10 frames, for example -T 900:160,120; -S frame also writes the
  * screens at that frame, to prefix-frame-top.png and prefix-frame-bottom.png;
  * -P loads the game's saves from a file (if it exists) and writes them back at the end;
@@ -191,8 +192,11 @@ static void save_screens(n3ds *s, const char *prefix) {
     }
 }
 
-static const char *key_names[] = {"a", "b", "select", "start", "right", "left",
-                                   "up", "down", "r", "l", "x", "y"};
+/* Bit k is key_names[k]; zl and zr are the New 3DS's, cright..cdown push its C-stick */
+static const char *key_names[] = {"a", "b", "select", "start", "right", "left", "up", "down",
+                                   "r", "l", "x", "y", "", "", "zl", "zr", "", "", "", "",
+                                   "", "", "", "", "cright", "cleft", "cup", "cdown"};
+#define CSTICK_KEYS (0xFu << 24)
 
 /* "a+up" -> N3DS_KEY_A | N3DS_KEY_UP, or 0 if a name is unknown */
 static u32 parse_keys(const char *p) {
@@ -201,7 +205,7 @@ static u32 parse_keys(const char *p) {
         size_t n = strcspn(p, "+");
         u32 bit = 0;
         for (u32 k = 0; k < sizeof key_names / sizeof *key_names; k++)
-            if (strlen(key_names[k]) == n && !strncmp(p, key_names[k], n)) bit = 1u << k;
+            if (n && strlen(key_names[k]) == n && !strncmp(p, key_names[k], n)) bit = 1u << k;
         if (!bit) return 0;
         keys |= bit;
         p += n;
@@ -254,7 +258,7 @@ int main(int argc, char **argv) {
             press_at[npress] = strtol(argv[++i], &end, 0);
             press_keys[npress] = *end == ':' ? parse_keys(end + 1) : 0;
             if (!press_keys[npress]) {
-                fprintf(stderr, "-k wants frame:buttons, buttons from a b select start right left up down r l x y\n");
+                fprintf(stderr, "-k wants frame:buttons, buttons from a b select start right left up down r l x y zl zr cright cleft cup cdown\n");
                 return 2;
             }
             npress++;
@@ -328,7 +332,9 @@ int main(int argc, char **argv) {
         u32 keys = 0;
         for (int k = 0; k < npress; k++)
             if (i >= press_at[k] && i < press_at[k] + 10) keys |= press_keys[k];
-        s->hid.buttons = keys;
+        s->hid.buttons = keys & ~CSTICK_KEYS;
+        s->hid.cstick_x = (s16)(keys & 1u << 24 ? 156 : keys & 1u << 25 ? -156 : 0);
+        s->hid.cstick_y = (s16)(keys & 1u << 26 ? 156 : keys & 1u << 27 ? -156 : 0);
         s->hid.touching = 0;
         for (int k = 0; k < ntouch; k++)
             if (i >= touch_at[k] && i < touch_at[k] + 10)
