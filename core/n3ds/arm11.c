@@ -10,6 +10,7 @@
  * their handler. */
 #define ARM11_INTERNAL
 #include "arm11.h"
+#include <stdlib.h>
 #include <string.h>
 
 typedef void (*arm_fn)(arm11 *c, u32 op);
@@ -436,6 +437,14 @@ static void arm_excl(arm11 *c, u32 op) {
     int rd = (op >> 12) & 15, rt = op & 15;
     int load = (op >> 20) & 1;
     int kind = (op >> 21) & 3;   /* 0 word, 1 doubleword, 2 byte, 3 halfword */
+    /* UNPREDICTABLE forms (the PC as an operand, a doubleword pair that is not an even
+     * register and the next, below r14): undefined here */
+    int pair = load ? rd : rt;
+    if (((op >> 16) & 15) == 15 || rd == 15 || (!load && rt == 15) ||
+        (kind == 1 && ((pair & 1) || pair == 14))) {
+        arm11_undefined(c, op);
+        return;
+    }
     if (load) {
         c->excl_addr = a;
         c->excl_valid = 1;
@@ -1209,7 +1218,51 @@ void arm11_init(arm11 *c, u8 **page_table, const arm11_hooks *hooks, void *user)
     c->user = user;
     if (!tables_ready) build_tables();   /* the tables are the same for every CPU */
     arm11_reset(c, 0, 0);
+    const char *e = getenv("SPARK_N3DS_JIT");
+    arm11_set_jit(c, !e ? 1 : e[0] == '0' ? 0 : !strcmp(e, "verify") ? 2 : 1);
 }
+
+void arm11_free(arm11 *c) {
+    arm11_set_jit(c, 0);
+    free(c->code_pages);
+    c->code_pages = NULL;
+}
+
+/* code_pages stays when the JIT is turned off: its pages are still write-protected, and
+ * the first write to each lifts it as usual */
+int arm11_set_jit(arm11 *c, int on) {
+    if (!on) {
+        jit_free(c->jit);
+        c->jit = NULL;
+        return 0;
+    }
+    if (!c->code_pages) c->code_pages = calloc(ARM_PAGES, 1);
+    if (!c->code_pages) return 0;
+    if (!c->jit) c->jit = jit_new();
+    if (c->jit) jit_set_verify(c->jit, on == 2);
+    return c->jit != NULL;
+}
+
+int arm11_code_written(arm11 *c, u32 addr) {
+    u32 page = addr >> ARM_PAGE_BITS;
+    if (!arm11_code_page(c, page)) return 0;
+    u8 *m = &c->code_pages[page];
+    *m = (u8)((*m & 0xFE) + (*m < 0xFE ? 2 : 0));
+    if (c->jit) jit_page_written(c->jit, page);
+    c->branched = 1;   /* the running block may be the code that changed: leave it */
+    return 1;
+}
+
+void arm11_jit_flush(arm11 *c) {
+    if (c->jit) jit_clear(c->jit);
+}
+
+arm11_op arm11_arm_op(u32 op) {
+    if (op >> 28 == 0xF) return arm_unconditional;
+    return arm_table[((op >> 16) & 0xFF0) | ((op >> 4) & 15)];
+}
+
+arm11_op arm11_thumb_op(u32 op) { return th_table[(op & 0xFFFF) >> 6]; }
 
 void arm11_reset(arm11 *c, u32 entry, int thumb) {
     memset(c->r, 0, sizeof c->r);
@@ -1224,6 +1277,26 @@ void arm11_reset(arm11 *c, u32 entry, int thumb) {
     c->branched = 0;
 }
 
+static inline void step(arm11 *c) {
+    u32 pc = c->pc;
+    c->branched = 0;
+    if (c->cpsr & PSR_T) {
+        u32 op = rd16(c, pc);
+        c->r[15] = pc + 4;
+        c->pc = pc + 2;
+        th_table[op >> 6](c, op);
+    } else {
+        u32 op = rd32(c, pc);
+        c->r[15] = pc + 8;
+        c->pc = pc + 4;
+        u32 cond = op >> 28;
+        if (cond == 0xF) arm_unconditional(c, op);
+        else if (cond == 0xE || cond_ok(c->cpsr, cond))
+            arm_table[((op >> 16) & 0xFF0) | ((op >> 4) & 15)](c, op);
+    }
+    c->ticks++;
+}
+
 s64 arm11_run(arm11 *c, s64 n) {
     if (n <= 0) return 0;
     u64 start = c->ticks, end = start + (u64)n;
@@ -1231,23 +1304,19 @@ s64 arm11_run(arm11 *c, s64 n) {
     vfp_host_enter(c);
     /* ticks counts as it goes, so a hook can read the time mid-run */
     while (c->ticks < end && !c->stop) {
-        u32 pc = c->pc;
-        c->branched = 0;
-        if (c->cpsr & PSR_T) {
-            u32 op = rd16(c, pc);
-            c->r[15] = pc + 4;
-            c->pc = pc + 2;
-            th_table[op >> 6](c, op);
-        } else {
-            u32 op = rd32(c, pc);
-            c->r[15] = pc + 8;
-            c->pc = pc + 4;
-            u32 cond = op >> 28;
-            if (cond == 0xF) arm_unconditional(c, op);
-            else if (cond == 0xE || cond_ok(c->cpsr, cond))
-                arm_table[((op >> 16) & 0xFF0) | ((op >> 4) & 15)](c, op);
+        if (c->jit) {
+            const jit_block *b = jit_find(c, c->pc, (c->cpsr & PSR_T) != 0);
+            if (b) {
+                if ((u64)b->n <= end - c->ticks) {
+                    b->fn(c);
+                    continue;
+                }
+                /* the block is longer than what is left of the slice: finish it here */
+                while (c->ticks < end && !c->stop) step(c);
+                break;
+            }
         }
-        c->ticks++;
+        step(c);
     }
     vfp_host_leave(c);
     return (s64)(c->ticks - start);

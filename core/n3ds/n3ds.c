@@ -52,6 +52,7 @@ static u32 hook_read(void *user, u32 addr, int bytes) {
 
 static void hook_write(void *user, u32 addr, u32 value, int bytes) {
     n3ds *s = user;
+    arm11_code_written(&s->cpu, addr);   /* before the view is rebuilt, which lifts it */
     u8 *h = mem_cpu_fault(s, addr, 1);
     if (h) {
         memcpy(h, &value, (size_t)bytes);
@@ -132,6 +133,7 @@ void n3ds_destroy(n3ds *s) {
     free(s->font);
     aac_free(s->audio.aac);
     pica_free(s);
+    arm11_free(&s->cpu);
     mem_free(s);
     n3ds_title_free(&s->title);
     free(s);

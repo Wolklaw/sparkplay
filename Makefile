@@ -106,7 +106,13 @@ build/n3ds_aac: tests/n3ds/aac_test.c core/n3ds/aac.c core/n3ds/aac_tables.c $(w
 	@mkdir -p build
 	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/aac_test.c core/n3ds/aac.c core/n3ds/aac_tables.c -lm
 
+# Runs random code on the JIT and the interpreter side by side: build/n3ds_jit [rounds] [seed] [first]
+n3ds-jit: build/n3ds_jit
+build/n3ds_jit: tests/n3ds/jit_test.c core/n3ds/arm11.c core/n3ds/arm11_jit.c core/n3ds/vfp.c $(wildcard core/n3ds/*.h)
+	@mkdir -p build
+	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/jit_test.c core/n3ds/arm11.c core/n3ds/arm11_jit.c core/n3ds/vfp.c -lm
+
 clean:
 	rm -rf build
 
-.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac n3ds-proctex n3ds-gs
+.PHONY: all clean n3ds-shim n3ds-info n3ds-boot n3ds-aac n3ds-proctex n3ds-gs n3ds-jit

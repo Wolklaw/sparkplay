@@ -504,6 +504,7 @@ static u32 ro_unload(n3ds *s, u32 va) {
 void ro_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
     (void)ses;
     u32 id = cmd[0] >> 16, rc = R_OK;
+    if (id >= 0x0004 && id <= 0x0009) arm11_jit_flush(&s->cpu);   /* code is patched in place */
     switch (id) {
     case 0x0001:   /* Initialize: static.crs buffer, size, address */
         rc = ro_init(s, cmd[1], cmd[2], cmd[3]);

@@ -67,6 +67,7 @@ static void view_page(n3ds *s, u32 vp) {
         if (s->guard[i] & GUARD_W) r = NULL;
         w = NULL;
     }
+    if (arm11_code_page(&s->cpu, vp)) w = NULL;   /* the JIT watches it for rewrites */
     s->rpt[vp] = r;
     s->wpt[vp] = w;
 }
