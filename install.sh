@@ -69,7 +69,8 @@ python3 -c 'import ctypes.util, sys; sys.exit(0 if ctypes.util.find_library("SDL
 # The cores
 if command -v make >/dev/null && command -v "${CC:-gcc}" >/dev/null; then
   make -s -C "$here" ARCH=native
-elif [ -f "$here/build/libsparkcore.so" ] && [ -f "$here/build/libsparkretro.so" ]; then
+elif [ -f "$here/build/libsparkcore.so" ] && [ -f "$here/build/libsparkretro.so" ] \
+     && [ -f "$here/build/libspark3ds.so" ]; then
   echo "No C compiler; using the prebuilt cores in build/"
 else
   echo "install.sh: building the cores needs make and gcc (or use a release download, which has them built)" >&2
@@ -110,7 +111,11 @@ fi
 rm -rf -- "$LIB"
 install -d "$LIB/sparkplay"
 install -m 0644 "$here"/frontend/sparkplay/*.py "$LIB/sparkplay/"
-install -m 0755 "$here/build/libsparkcore.so" "$here/build/libsparkretro.so" "$LIB/sparkplay/"
+install -m 0755 "$here/build/libsparkcore.so" "$here/build/libsparkretro.so" \
+  "$here/build/libspark3ds.so" "$LIB/sparkplay/"
+# The 3DS core's own system font (SIL Open Font License; its notices go with it)
+install -m 0644 "$here/core/n3ds/font/sparkfont.bcfnt" "$LIB/sparkplay/"
+install -m 0644 "$here/core/n3ds/font/LICENSE" "$LIB/sparkplay/sparkfont-LICENSE"
 [ -z "$engine" ] || install -m 0755 "$engine" "$LIB/sparkplay/azahar_libretro.so"
 # Azahar's own app, for Play Together, if it has been built (bash packaging/bundle-azahar.sh).
 if [ -x "$here/third_party/azahar-dist/azahar" ]; then

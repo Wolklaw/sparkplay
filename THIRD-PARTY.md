@@ -5,7 +5,7 @@ app) is under the MIT license in `LICENSE`. The installers also bring these, unc
 
 | What | Used for | License | Source |
 | --- | --- | --- | --- |
-| Azahar's libretro build (`azahar_libretro`) | Running 3DS games, until Spark Play's own 3DS core can | GPL-2.0-or-later | https://github.com/azahar-emu/azahar (the release named in `packaging/downloads.env`) |
+| Azahar's libretro build (`azahar_libretro`) | Running 3DS games Spark Play's own 3DS core can't (homebrew `.3dsx`), or all of them when its own engine is turned off in Settings | GPL-2.0-or-later | https://github.com/azahar-emu/azahar (the release named in `packaging/downloads.env`) |
 | Azahar's app (Windows installer only) | Play Together rooms for 3DS games | GPL-2.0-or-later, with Qt under LGPL-3.0 | https://github.com/azahar-emu/azahar (same release) |
 | SDL3 (Windows installer only; on Linux the system's) | Game windows, sound, controllers | zlib | https://github.com/libsdl-org/SDL |
 | Microsoft Visual C++ runtime (Windows installer, only when missing) | Azahar's app | Microsoft's redistributable license | https://aka.ms/vs/17/release/vc_redist.x64.exe |

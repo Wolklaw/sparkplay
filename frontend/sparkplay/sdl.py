@@ -29,7 +29,7 @@ WINDOW_OPENGL, WINDOW_RESIZABLE, WINDOW_HIGH_PIXEL_DENSITY = 0x2, 0x20, 0x2000
 PIXELFORMAT_XRGB8888 = 0x16161804
 PIXELFORMAT_ARGB8888 = 0x16362004
 TEXTUREACCESS_STREAMING = 1
-SCALEMODE_NEAREST = 0
+SCALEMODE_NEAREST, SCALEMODE_LINEAR = 0, 1
 BLENDMODE_BLEND = 1
 AUDIO_S16LE = 0x8010
 AUDIO_DEVICE_DEFAULT_PLAYBACK = 0xFFFFFFFF
@@ -140,6 +140,7 @@ def _bind(L):
     f("SDL_SetWindowFullscreen", C.c_bool, P, C.c_bool)
     f("SDL_GetWindowFlags", C.c_uint64, P)
     f("SDL_SetWindowMinimumSize", C.c_bool, P, C.c_int, C.c_int)
+    f("SDL_SetWindowSize", C.c_bool, P, C.c_int, C.c_int)
     f("SDL_SetWindowPosition", C.c_bool, P, C.c_int, C.c_int)
     f("SDL_RaiseWindow", C.c_bool, P)
     f("SDL_GetWindowSize", C.c_bool, P, C.POINTER(C.c_int), C.POINTER(C.c_int))

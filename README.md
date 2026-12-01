@@ -47,10 +47,11 @@ screenshot. Gamepads work; with several pads, pad 1 drives window 1 and so on.
 
 - `core/` C11 cores behind one API (`spark_core.h`), built into `build/libsparkcore.so`
   (`sparkcore.dll` on Windows). `core/gb` Game Boy / Color, `core/gba` Game Boy Advance,
-  `dispatch.c` picks one per ROM. `core/retro/host.c` (`libsparkretro`) runs the 3DS engine in a
-  Spark Play window.
-- `frontend/sparkplay` Python: SDL3 game windows (`player.py`, `player3ds.py`), Tk library
-  (`library.py`).
+  `dispatch.c` picks one per ROM. `core/n3ds` is Spark Play's own 3DS core, built into
+  `build/libspark3ds.so` (`spark3ds.dll`) behind `core/spark3ds.h`. `core/retro/host.c`
+  (`libsparkretro`) runs Azahar's 3DS engine in a Spark Play window.
+- `frontend/sparkplay` Python: SDL3 game windows (`player.py`; `player3ds_spark.py` on our 3DS
+  core, `player3ds.py` on Azahar's), Tk library (`library.py`).
 - `packaging/` the Linux menu entry and icons, the Windows build (`windows/`, `../build.ps1`,
   `../setup.iss`), and the pinned downloads (`downloads.env`).
 
@@ -66,8 +67,8 @@ Raising `VERSION` in `frontend/sparkplay/__init__.py` and pushing to main makes 
 
 ## 3DS
 
-3DS games open in Spark Play's own window, with the same pause screen, save states, fast forward,
-screenshots and full screen as the other systems, set to New Nintendo 3DS XL mode.
+3DS games open in Spark Play's own window, with the same pause screen, fast forward, screenshots
+and full screen as the other systems, set to New Nintendo 3DS XL mode.
 
 In game: X = A, Z = B, S = X, A = Y, Q = L, W = R, 1 = ZL, 2 = ZR, Enter = Start, Backspace =
 Select. Arrows move the circle pad, T F G H are the d-pad, and the mouse is the touch screen. F9
@@ -76,14 +77,29 @@ swaps the screens, F10 changes the layout. Gamepads work, with the right stick a
 Games must be decrypted dumps: `.3ds`/`.cci`, `.cxi` or `.3dsx`. The library flags encrypted
 ones and won't start them.
 
-**The engine.** For now the 3DS emulation itself is Azahar's (an open-source 3DS emulator), its
-libretro build, loaded by `core/retro/host.c`. Spark Play's own 3DS core is being written in
-`core/n3ds` and will replace it once it runs games. The installers download Azahar's official
+**The engine.** Games run on Spark Play's own 3DS core (`core/n3ds`), written from scratch.
+It is new and incomplete:
+
+- Tried so far: Ocarina of Time 3D and Majora's Mask 3D play their openings, Pokémon Y, Alpha
+  Sapphire and Ultra Moon reach their intros. Super Mario Maker stops at "no Personal Mii": it
+  needs the Mii data from a real console.
+- It isn't full speed yet: about 45 to 55 frames a second of the 3DS's 60 on a fast PC.
+- No save states yet (F1 to F4 say so). Saves are kept per console in
+  `.../spark-play/3ds/consoleN/Spark/saves`, one file per game, with five backups.
+- Games that need system data (some do) read it from `.../spark-play/3ds/system`, as
+  `<title id>.app` or `.romfs` files dumped from your own 3DS. None is included.
+- The text font is Spark Play's own, drawn from Noto (see `THIRD-PARTY.md`), so in-game text
+  looks a little different from a real 3DS.
+
+Azahar's engine (an open-source 3DS emulator, its libretro build loaded by
+`core/retro/host.c`) is still there: for `.3dsx` homebrew, for files our core can't open, for
+Playing together, and for every game if you turn off "3DS: Spark Play's own engine" in
+Settings. Saves don't move between the two engines yet. The installers download Azahar's official
 release build. To use your own build of it instead, `bash packaging/bundle-azahar.sh` (in a
 Fedora toolbox) builds it into `third_party/`, and `install.sh` picks that up.
 
-Each slot is a whole console: its own system memory, SD card (where the game saves), console ID
-and settings, in `.../spark-play/3ds/console1`, `console2`, ... Two windows can't share a
+Each slot is a whole console: its own system memory, SD card (where Azahar saves), saves,
+console ID and settings, in `.../spark-play/3ds/console1`, `console2`, ... Two windows can't share a
 console, so pick another one for a second window.
 
 **Playing together (trades, battles).** This still uses Azahar's own app and windows. Pick the

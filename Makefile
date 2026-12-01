@@ -1,5 +1,5 @@
-# Linux:   make                 build/libsparkcore.so, build/libsparkretro.so
-# Windows: make (MSYS2 MinGW)   build/sparkcore.dll, build/sparkretro.dll
+# Linux:   make                 build/libsparkcore.so, build/libsparkretro.so, build/libspark3ds.so
+# Windows: make (MSYS2 MinGW)   build/sparkcore.dll, build/sparkretro.dll, build/spark3ds.dll
 #   or cross-compile from Linux: make TARGET=windows CC=x86_64-w64-mingw32-gcc
 CC ?= gcc
 ifeq ($(OS),Windows_NT)
@@ -16,6 +16,7 @@ CFLAGS += -std=gnu11 -Icore
 ifeq ($(TARGET),windows)
 LIB = build/sparkcore.dll
 RETRO = build/sparkretro.dll
+LIB3DS = build/spark3ds.dll
 OBJDIR = build/obj-windows
 # No MinGW runtime DLLs to ship next to them
 LDFLAGS += -static-libgcc
@@ -24,6 +25,7 @@ else
 CFLAGS += -fPIC
 LIB = build/libsparkcore.so
 RETRO = build/libsparkretro.so
+LIB3DS = build/libspark3ds.so
 OBJDIR = build/obj
 LIBDL = -ldl
 endif
@@ -31,7 +33,7 @@ endif
 SRC = core/dispatch.c $(wildcard core/gb/*.c) $(wildcard core/gba/*.c)
 OBJ = $(patsubst core/%.c,$(OBJDIR)/%.o,$(SRC))
 
-all: $(LIB) $(RETRO)
+all: $(LIB) $(RETRO) $(LIB3DS)
 
 $(LIB): $(OBJ)
 	$(CC) -shared $(LDFLAGS) -o $@ $^ -lm
@@ -45,7 +47,7 @@ $(OBJDIR)/%.o: core/%.c $(wildcard core/*.h core/gb/*.h core/gba/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-# Our own 3DS core (work in progress, not in the library yet). The VFP code switches the
+# Our own 3DS core (core/n3ds). The VFP code switches the
 # host's rounding mode, so the compiler must not fold or move float math across that.
 # ARM rounds a multiply-accumulate twice, so no fused multiply-add either.
 N3DS_SRC = $(wildcard core/n3ds/*.c)
@@ -54,6 +56,19 @@ N3DS_CFLAGS = $(CFLAGS) -frounding-math -ffp-contract=off
 ifneq ($(TARGET),windows)
 N3DS_CFLAGS += -pthread
 endif
+N3DS_OBJ = $(patsubst core/%.c,$(OBJDIR)/%.o,$(N3DS_SRC) core/spark3ds.c)
+
+# Our own 3DS core as its own library (spark3ds.h); only the s3_ functions are exported
+$(LIB3DS): $(N3DS_OBJ)
+	$(CC) -shared $(LDFLAGS) $(if $(filter-out windows,$(TARGET)),-pthread) -o $@ $^ -lm
+
+$(OBJDIR)/n3ds/%.o: core/n3ds/%.c $(wildcard core/n3ds/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(N3DS_CFLAGS) -fvisibility=hidden -c -o $@ $<
+
+$(OBJDIR)/spark3ds.o: core/spark3ds.c core/spark3ds.h $(wildcard core/n3ds/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(N3DS_CFLAGS) -fvisibility=hidden -c -o $@ $<
 
 # Test build of the CPU for tests/n3ds/diff_cpu.py and vfp_vec.py
 n3ds-shim: build/n3ds_cpu_shim.so
