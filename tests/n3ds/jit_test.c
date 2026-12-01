@@ -131,13 +131,13 @@ static u32 rbase(void) {   /* base registers: mostly r0-r7, which hold addresses
 }
 
 static u32 gen_arm(u32 here, u32 code_end) {
-    u32 k = rndn(100), c = rcond() << 28;
+    u32 k = rndn(130), c = rcond() << 28;
     if (k < 28) {   /* data processing, immediate or shifted register */
         u32 opc = rndn(16), s = (opc >= 8 && opc <= 11) ? 1 : rndn(2);
         u32 rd = rndn(12) ? rndn(15) : 15;
         u32 op = c | opc << 21 | s << 20 | rreg() << 16 | rd << 12;
         if (rndn(2)) return op | 1u << 25 | rndn(16) << 8 | rndn(256);
-        if (rndn(8) == 0) return op | rndn(16) << 8 | rndn(4) << 5 | 1u << 4 | rreg();
+        if (rndn(3) == 0) return op | rreg() << 8 | rndn(4) << 5 | 1u << 4 | rreg();
         return op | rndn(32) << 7 | rndn(4) << 5 | rreg();
     }
     if (k < 46) {   /* LDR/STR/LDRB/STRB */
@@ -189,6 +189,63 @@ static u32 gen_arm(u32 here, u32 code_end) {
         if (r == 0) return c | 0x01900F9Fu | rn << 16 | rndn(13) << 12;
         if (r == 1) return c | 0x01800F90u | rn << 16 | rndn(13) << 12 | rndn(13);
         return 0xF57FF01Fu;
+    }
+    if (k < 95) {   /* every exclusive: word, double, byte, half */
+        u32 kind = rndn(4), rn = rndn(3), L = rndn(2);
+        u32 r1 = kind == 1 ? rndn(7) * 2 : rndn(13), r2 = rndn(13);
+        if (rndn(16) == 0) { r1 = rndn(16); rn = rndn(16); }
+        if (L) return c | 0x01900F9Fu | kind << 21 | rn << 16 | r1 << 12;
+        return c | 0x01800F90u | kind << 21 | rn << 16 | r2 << 12 | r1;
+    }
+    if (k < 98) {   /* CP15: the thread pointers, the barriers, some others */
+        u32 r = rndn(4), L = rndn(2), rd = rreg();
+        if (r < 2) return c | 0x0E0D0F10u | L << 20 | rd << 12 | (2 + rndn(2)) << 5;
+        if (r == 2) {
+            static const u32 bar[3] = {0x0E070F95u, 0x0E070F9Au, 0x0E070FBAu};
+            return c | bar[rndn(3)] | rd << 12;
+        }
+        return c | 0x0E000F10u | rndn(8) << 21 | L << 20 | rndn(16) << 16 | rd << 12 |
+               rndn(8) << 5 | rndn(16);
+    }
+    if (k < 102) {   /* MSR immediate, hints */
+        if (rndn(2)) return c | 0x0320F000u | rndn(6);
+        return c | 0x0320F000u | rndn(2) << 22 | rndn(16) << 16 | rndn(16) << 8 | rndn(256);
+    }
+    if (k < 106) {   /* MRS, MSR register, CLZ */
+        u32 r = rndn(3);
+        if (r == 0) return c | 0x010F0000u | rndn(2) << 22 | rreg() << 12;
+        if (r == 1) return c | 0x0120F000u | rndn(2) << 22 | rndn(16) << 16 | rreg();
+        return c | 0x016F0F10u | rreg() << 12 | rreg();
+    }
+    if (k < 110) {   /* SMLAxy, SMLAWy, SMULWy, SMLALxy, SMULxy */
+        return c | 0x01000080u | rndn(4) << 21 | rreg() << 16 | rreg() << 12 | rreg() << 8 |
+               rndn(4) << 5 | rreg();
+    }
+    if (k < 118) {   /* parallel add/subtract */
+        return c | 0x06000F10u | rndn(8) << 20 | rreg() << 16 | rreg() << 12 | rndn(8) << 5 |
+               rreg();
+    }
+    if (k < 126) {   /* PKH, SSAT, USAT, SEL, extends, REV */
+        u32 r = rndn(4), rd = rreg(), rm = rreg();
+        if (r == 0)   /* PKH, SSAT, USAT */
+            return c | 0x06800010u | (rndn(2) ? 0 : 2 + rndn(6)) << 20 | rndn(16) << 16 |
+                   rd << 12 | rndn(32) << 7 | rndn(2) << 6 | rm;
+        if (r == 1) {   /* extends, with or without the add */
+            static const u32 ext[6] = {0x0, 0x2, 0x3, 0x4, 0x6, 0x7};
+            return c | 0x06800070u | ext[rndn(6)] << 20 | (rndn(3) ? rreg() : 15) << 16 |
+                   rd << 12 | rndn(4) << 10 | rm;
+        }
+        if (r == 2) {   /* REV, REV16, REVSH, SEL */
+            static const u32 f[4] = {0x06BF0F30u, 0x06BF0FB0u, 0x06FF0FB0u, 0x06800FB0u};
+            u32 i = rndn(4);
+            return c | f[i] | (i == 3 ? rreg() << 16 : 0) | rd << 12 | rm;
+        }
+        return c | 0x06800010u | rndn(8) << 20 | (rnd() & 0x000FFFE0u) | rm;
+    }
+    if (k < 128) {   /* PLD */
+        if (rndn(2)) return 0xF550F000u | rndn(2) << 23 | rbase() << 16 | rndn(4096);
+        return 0xF750F000u | rndn(2) << 23 | rbase() << 16 | rndn(32) << 7 | rndn(4) << 5 |
+               rndn(2) << 4 | rreg();
     }
     return rnd();
 }
@@ -246,10 +303,12 @@ static void setup(machine *a, machine *b, int thumb) {
         }
     }
     c->r[13] = DATA_VA + 4096 * (1 + rndn(DATA_PAGES - 2)) + rndn(1024) * 4;
-    c->cpsr = (rnd() & 0xF0000000u) | (rnd() & PSR_GE) | PSR_USR | (thumb ? PSR_T : 0);
+    c->cpsr = (rnd() & 0xF8000000u) | (rnd() & PSR_GE) | PSR_USR | (thumb ? PSR_T : 0);
     for (int i = 0; i < 32; i++) c->vfp.s[i] = rnd();
     c->excl_valid = rndn(2);
     c->excl_addr = c->r[rndn(8)] & ~7u;
+    c->tls = rnd();
+    c->tpidrurw = rnd();
     u32 start = CODE_VA + rndn(CODE_PAGES * 4096 / 4) * 4;
     if (rndn(4) == 0) start = CODE_VA + 4096 - 4 * (1 + rndn(4));
     c->pc = start;
@@ -296,6 +355,7 @@ static int same(const machine *a, const machine *b, char *why, size_t n) {
     CHK(fpscr, "%08x")
     CHK(excl_valid, "%d")
     CHK(stop, "%d")
+    CHK(tpidrurw, "%08x")
 #undef CHK
     if (x->ticks != y->ticks) {
         snprintf(why, n, "ticks %llu vs %llu", (unsigned long long)x->ticks,

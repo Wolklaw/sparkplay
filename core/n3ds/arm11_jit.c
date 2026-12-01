@@ -558,24 +558,11 @@ static void ld_guest(J *j, int r, int n) {
     else ld32(&j->x, r, RBX, GR(n));
 }
 
-/* A load to the pc, value in reg (not RCX): interworking branch, then leave. The target
- * is looked up in the fast table on the way out; a hit jumps into its block's link entry
- * (rdx = 0: nothing to link), a miss returns to the dispatcher. */
-static void branch_to(J *j, int reg) {
+/* Leave for the guest address in reg (not RCX), its block key in ecx. The target is looked
+ * up in the fast table on the way out; a hit jumps into its block's link entry (rdx = 0:
+ * nothing to link), a miss returns to the dispatcher. */
+static void branch_out(J *j, int reg) {
     X *x = &j->x;
-    if (reg == RCX) x->bad = 1;
-    test_ri(x, reg, 1);
-    u8 *arm = jcc32(x, CC_Z);
-    alu_mi(x, 0, ALU_OR, RBX, OFF(cpsr), PSR_T);
-    alu_ri(x, ALU_AND, reg, ~1u);
-    mov_rr(x, RCX, reg);
-    alu_ri(x, ALU_OR, RCX, 1);        /* the key: Thumb */
-    u8 *done = jmp32(x);
-    patch(x, arm, x->p);
-    alu_mi(x, 0, ALU_AND, RBX, OFF(cpsr), ~PSR_T);
-    alu_ri(x, ALU_AND, reg, ~3u);
-    mov_rr(x, RCX, reg);              /* the key: ARM */
-    patch(x, done, x->p);
     st32(x, reg, RBX, OFF(pc));
     flush_ticks(j, j->pend + 1);
     if (!j->j->verify) {
@@ -595,18 +582,45 @@ static void branch_to(J *j, int reg) {
     epilogue(x);
 }
 
+/* A load to the pc, value in reg (not RCX): interworking branch, then leave */
+static void branch_to(J *j, int reg) {
+    X *x = &j->x;
+    if (reg == RCX) x->bad = 1;
+    test_ri(x, reg, 1);
+    u8 *arm = jcc32(x, CC_Z);
+    alu_mi(x, 0, ALU_OR, RBX, OFF(cpsr), PSR_T);
+    alu_ri(x, ALU_AND, reg, ~1u);
+    mov_rr(x, RCX, reg);
+    alu_ri(x, ALU_OR, RCX, 1);        /* the key: Thumb */
+    u8 *done = jmp32(x);
+    patch(x, arm, x->p);
+    alu_mi(x, 0, ALU_AND, RBX, OFF(cpsr), ~PSR_T);
+    alu_ri(x, ALU_AND, reg, ~3u);
+    mov_rr(x, RCX, reg);              /* the key: ARM */
+    patch(x, done, x->p);
+    branch_out(j, reg);
+}
+
+/* loads guest register n, the pc reading as pcv */
+static void ld_pcv(J *j, int r, int n, u32 pcv) {
+    if (n == 15) mov_ri(&j->x, r, pcv);
+    else ld32(&j->x, r, RBX, GR(n));
+}
+
 /* ── ARM data processing ── */
 
 static int arm_dp(J *j, u32 op) {
     X *x = &j->x;
-    int imm = (op >> 25) & 1;
-    if (!imm && (op & 0x10)) return 0;   /* register-shifted register: interpreter */
-    int opc = (op >> 21) & 15, s = (op >> 20) & 1, rn = (op >> 16) & 15, rd = (op >> 12) & 15;
+    int imm = (op >> 25) & 1, regsh = !imm && (op & 0x10);
+    int opc = (op >> 21) & 15, rn = (op >> 16) & 15, rd = (op >> 12) & 15;
     int cmp = opc >= 8 && opc <= 11;
-    if (cmp && !s) return 0;
-    if (rd == 15 && !cmp) return 0;
+    if (cmp && !(op & (1u << 20))) return 0;
+    if (regsh && ((op >> 8) & 15) == 15) return 0;
     int logical = opc <= 1 || opc == 8 || opc == 9 || opc >= 12;
+    /* flags: logical ops writing the pc leave them alone (the interpreter's choice) */
+    int s = ((op >> 20) & 1) && (cmp || !logical || rd != 15);
     int need_c = s && logical;
+    u32 pcv = j->pc + (regsh ? 12 : 8);   /* a register-shifted operand reads the pc 4 later */
     int shc = 0;   /* 0: C unchanged, 1: C = shc_val, 2: C in r8b */
     u32 shc_val = 0;
     u8 *skip = cond_skip(j, op >> 28);
@@ -620,7 +634,47 @@ static int arm_dp(J *j, u32 op) {
     } else {
         int rm = op & 15, type = (op >> 5) & 3;
         u32 amt = (op >> 7) & 31;
-        ld_guest(j, RCX, rm);
+        if (regsh) {
+            em_mem(x, 0, 0, 0x0FB6, 2, RCX, RBX, -1, 0, GR((op >> 8) & 15));   /* movzx ecx, Rs.b */
+            ld_pcv(j, RDX, rm, pcv);
+            if (need_c) { bt_mi(x, RBX, OFF(cpsr), 29); setcc(x, CC_C, R8); }
+            static const int kind[4] = {SH_SHL, SH_SHR, SH_SAR, SH_ROR};
+            test_rr(x, RCX, RCX);
+            u8 *z = jcc32(x, CC_Z), *big = NULL, *rz = NULL;
+            if (type == 3) {
+                alu_ri(x, ALU_AND, RCX, 31);
+                rz = jcc32(x, CC_Z);
+            } else {
+                alu_ri(x, ALU_CMP, RCX, 32);
+                big = jcc32(x, CC_NC);
+            }
+            em_rr(x, 0, 0, 0xD3, 1, kind[type], RDX);   /* shift edx, cl */
+            if (need_c) setcc(x, CC_C, R8);
+            u8 *done = jmp32(x);
+            if (type == 3) {   /* ROR by a multiple of 32: C = bit 31 */
+                patch(x, rz, x->p);
+                if (need_c) { bt_ri(x, RDX, 31); setcc(x, CC_C, R8); }
+            } else {
+                patch(x, big, x->p);
+                if (type == 2) {
+                    if (need_c) { bt_ri(x, RDX, 31); setcc(x, CC_C, R8); }
+                    shift_ri(x, SH_SAR, RDX, 31);
+                } else {
+                    if (need_c) {   /* exactly 32: the last bit out, otherwise 0 */
+                        setcc(x, CC_Z, R8);
+                        if (type == 1) shift_ri(x, SH_SHR, RDX, 31);
+                        em_rr(x, 0, 0, 0x20, 1, RDX, R8);   /* and r8b, dl */
+                    }
+                    alu_rr(x, ALU_XOR, RDX, RDX);
+                }
+            }
+            patch(x, z, x->p);
+            patch(x, done, x->p);
+            mov_rr(x, RCX, RDX);
+            if (need_c) shc = 2;
+            goto op2_done;
+        }
+        ld_pcv(j, RCX, rm, pcv);
         if (type == 0) {
             if (amt) {
                 shift_ri(x, SH_SHL, RCX, amt);
@@ -654,23 +708,23 @@ static int arm_dp(J *j, u32 op) {
 op2_done:;
     int sub_like = 0;
     switch (opc) {
-    case 0x0: case 0x8: ld_guest(j, RAX, rn); alu_rr(x, ALU_AND, RAX, RCX); break;
-    case 0x1: case 0x9: ld_guest(j, RAX, rn); alu_rr(x, ALU_XOR, RAX, RCX); break;
-    case 0x2: case 0xA: ld_guest(j, RAX, rn); alu_rr(x, ALU_SUB, RAX, RCX); sub_like = 1; break;
+    case 0x0: case 0x8: ld_pcv(j, RAX, rn, pcv); alu_rr(x, ALU_AND, RAX, RCX); break;
+    case 0x1: case 0x9: ld_pcv(j, RAX, rn, pcv); alu_rr(x, ALU_XOR, RAX, RCX); break;
+    case 0x2: case 0xA: ld_pcv(j, RAX, rn, pcv); alu_rr(x, ALU_SUB, RAX, RCX); sub_like = 1; break;
     case 0x3:
         mov_rr(x, RAX, RCX);
-        if (rn == 15) alu_ri(x, ALU_SUB, RAX, j->pc + 8);
+        if (rn == 15) alu_ri(x, ALU_SUB, RAX, pcv);
         else alu_rm(x, ALU_SUB, RAX, RBX, GR(rn));
         sub_like = 1;
         break;
-    case 0x4: case 0xB: ld_guest(j, RAX, rn); alu_rr(x, ALU_ADD, RAX, RCX); break;
+    case 0x4: case 0xB: ld_pcv(j, RAX, rn, pcv); alu_rr(x, ALU_ADD, RAX, RCX); break;
     case 0x5:
-        ld_guest(j, RAX, rn);
+        ld_pcv(j, RAX, rn, pcv);
         bt_mi(x, RBX, OFF(cpsr), 29);
         alu_rr(x, ALU_ADC, RAX, RCX);
         break;
     case 0x6:
-        ld_guest(j, RAX, rn);
+        ld_pcv(j, RAX, rn, pcv);
         bt_mi(x, RBX, OFF(cpsr), 29);
         b1(x, 0xF5);   /* cmc: x86 borrows on CF, ARM on !C */
         alu_rr(x, ALU_SBB, RAX, RCX);
@@ -678,15 +732,15 @@ op2_done:;
         break;
     case 0x7:
         mov_rr(x, RAX, RCX);
-        ld_guest(j, RDX, rn);
+        ld_pcv(j, RDX, rn, pcv);
         bt_mi(x, RBX, OFF(cpsr), 29);
         b1(x, 0xF5);
         alu_rr(x, ALU_SBB, RAX, RDX);
         sub_like = 1;
         break;
-    case 0xC: ld_guest(j, RAX, rn); alu_rr(x, ALU_OR, RAX, RCX); break;
+    case 0xC: ld_pcv(j, RAX, rn, pcv); alu_rr(x, ALU_OR, RAX, RCX); break;
     case 0xD: mov_rr(x, RAX, RCX); break;
-    case 0xE: not_r(x, RCX); ld_guest(j, RAX, rn); alu_rr(x, ALU_AND, RAX, RCX); break;
+    case 0xE: not_r(x, RCX); ld_pcv(j, RAX, rn, pcv); alu_rr(x, ALU_AND, RAX, RCX); break;
     default: mov_rr(x, RAX, RCX); not_r(x, RAX); break;
     }
     if (s) {
@@ -722,8 +776,15 @@ op2_done:;
         alu_rr(x, ALU_OR, RDX, RCX);
         st32(x, RDX, RBX, OFF(cpsr));
     }
-    if (!cmp) st32(x, RAX, RBX, GR(rd));
+    if (rd == 15 && !cmp) {   /* a branch within ARM state */
+        alu_ri(x, ALU_AND, RAX, ~3u);
+        mov_rr(x, RCX, RAX);
+        branch_out(j, RAX);
+    } else if (!cmp) {
+        st32(x, RAX, RBX, GR(rd));
+    }
     patch(x, skip, x->p);
+    j->nnative++;
     return 1;
 }
 
@@ -975,6 +1036,436 @@ static int arm_bx(J *j, u32 op) {
     return 1;
 }
 
+/* ── SSE2 (xmm0-xmm5 only: the rest are callee-saved on Windows) ── */
+
+static void sse(X *x, u32 opc, int dst, int src) { em_rr(x, 0, 1, 0x0F00u | opc, 2, dst, src); }
+
+/* shift by an immediate: opc 0x71 words, 0x72 dwords; ext 2 logical right, 4 arithmetic
+ * right, 6 left */
+static void sse_sh(X *x, u32 opc, int ext, int xr, u32 n) {
+    em_rr(x, 0, 1, 0x0F00u | opc, 2, ext, xr);
+    b1(x, n);
+}
+
+static void movd_xr(X *x, int xr, int r) { em_rr(x, 0, 1, 0x0F6E, 2, xr, r); }
+static void movd_rx(X *x, int r, int xr) { em_rr(x, 0, 1, 0x0F7E, 2, xr, r); }
+
+static void or_q(X *x) { alu_mi(x, 0, ALU_OR, RBX, OFF(cpsr), PSR_Q); }
+
+static void bswap(X *x, int r) {
+    if (r & 8) b1(x, 0x41);
+    b1(x, 0x0F);
+    b1(x, 0xC8 + (u32)(r & 7));
+}
+
+/* ── ARM exclusives ── */
+
+static int arm_excl(J *j, u32 op) {
+    X *x = &j->x;
+    int rn = (op >> 16) & 15, rd = (op >> 12) & 15, rt = op & 15;
+    int load = (op >> 20) & 1, kind = (op >> 21) & 3;   /* 0 word, 1 double, 2 byte, 3 half */
+    int pair = load ? rd : rt;
+    if (rn == 15 || rd == 15 || (!load && rt == 15) || (kind == 1 && ((pair & 1) || pair == 14)))
+        return 0;
+    static const u32 size[4] = {4, 8, 1, 2}, mask[4] = {~3u, ~7u, ~0u, ~1u};
+    u8 *skip = cond_skip(j, op >> 28);
+    slow *s = new_slow(j, op, 0);
+    ld32(x, RAX, RBX, GR(rn));
+    if (load) {
+        mov_rr(x, R10, RAX);
+        if (kind != 2) alu_ri(x, ALU_AND, RAX, mask[kind]);
+        fast_addr(j, s, 0, size[kind]);
+        st32(x, R10, RBX, OFF(excl_addr));
+        st_imm(x, RBX, OFF(excl_valid), 1);
+        ld_host(j, R11, kind == 1 ? 4 : (int)size[kind], 0, 0);
+        if (kind == 1) ld_host(j, R9, 4, 0, 4);
+        st32(x, R11, RBX, GR(rd));
+        if (kind == 1) st32(x, R9, RBX, GR(rd + 1));
+        s->join = x->p;
+    } else {
+        alu_mi(x, 0, ALU_CMP, RBX, OFF(excl_valid), 0);
+        u8 *f1 = jcc32(x, CC_Z);
+        mov_rr(x, RDX, RAX);
+        alu_rm(x, ALU_XOR, RDX, RBX, OFF(excl_addr));
+        test_ri(x, RDX, ~7u);
+        u8 *f2 = jcc32(x, CC_NZ);
+        if (kind != 2) alu_ri(x, ALU_AND, RAX, mask[kind]);
+        fast_addr(j, s, 1, size[kind]);
+        st_imm(x, RBX, OFF(excl_valid), 0);
+        ld32(x, R11, RBX, GR(rt));
+        st_host(j, R11, kind == 1 ? 4 : (int)size[kind], 0);
+        if (kind == 1) {
+            ld32(x, R11, RBX, GR(rt + 1));
+            st_host(j, R11, 4, 4);
+        }
+        st_imm(x, RBX, GR(rd), 0);
+        u8 *done = jmp32(x);
+        patch(x, f1, x->p);
+        patch(x, f2, x->p);
+        st_imm(x, RBX, OFF(excl_valid), 0);
+        st_imm(x, RBX, GR(rd), 1);
+        patch(x, done, x->p);
+        s->join = x->p;
+    }
+    patch(x, skip, x->p);
+    j->nnative++;
+    return 1;
+}
+
+/* ── ARM status register, misc space ── */
+
+static u32 msr_mask(u32 op) {
+    if (op & (1u << 22)) return 0;   /* SPSR: none in user mode */
+    return ((op & (1u << 19)) ? 0xF8000000u : 0) | ((op & (1u << 18)) ? PSR_GE : 0);
+}
+
+/* MSR immediate and the hints (NOP, SEV; YIELD/WFE/WFI give the slice back: interpreter) */
+static int arm_msr_imm(J *j, u32 op) {
+    X *x = &j->x;
+    if (!(op & (1u << 22)) && ((op >> 16) & 15) == 0) {
+        u32 h = op & 0xFF;
+        if (h >= 1 && h <= 3) return 0;
+        j->nnative++;
+        return 1;
+    }
+    u32 mask = msr_mask(op), rot = ((op >> 8) & 15) * 2, v = op & 0xFF;
+    if (rot) v = (v >> rot) | (v << (32 - rot));
+    if (mask) {
+        u8 *skip = cond_skip(j, op >> 28);
+        alu_mi(x, 0, ALU_AND, RBX, OFF(cpsr), ~mask);
+        if (v & mask) alu_mi(x, 0, ALU_OR, RBX, OFF(cpsr), v & mask);
+        patch(x, skip, x->p);
+    }
+    j->nnative++;
+    return 1;
+}
+
+/* SMLAxy, SMLAWy/SMULWy, SMLALxy, SMULxy */
+static int arm_smulxy(J *j, u32 op) {
+    X *x = &j->x;
+    int rd = (op >> 16) & 15, rn = (op >> 12) & 15, rs = (op >> 8) & 15, rm = op & 15;
+    int hx = (op >> 5) & 1, hy = (op >> 6) & 1, sub = (op >> 21) & 3;
+    int acc = sub == 0 || sub == 2 || (sub == 1 && !hx);
+    if (rd == 15 || rs == 15 || rm == 15 || (acc && rn == 15)) return 0;
+    u8 *skip = cond_skip(j, op >> 28);
+    if (sub == 1) {
+        em_mem(x, 1, 0, 0x63, 1, RAX, RBX, -1, 0, GR(rm));                 /* movsxd rax, [rm] */
+        em_mem(x, 1, 0, 0x0FBF, 2, RCX, RBX, -1, 0, GR(rs) + 2 * hy);      /* movsx rcx, word */
+        em_rr(x, 1, 0, 0x0FAF, 2, RAX, RCX);                               /* imul rax, rcx */
+        shift64_ri(x, SH_SAR, RAX, 16);
+    } else {
+        em_mem(x, 0, 0, 0x0FBF, 2, RAX, RBX, -1, 0, GR(rm) + 2 * hx);
+        em_mem(x, 0, 0, 0x0FBF, 2, RCX, RBX, -1, 0, GR(rs) + 2 * hy);
+        em_rr(x, 0, 0, 0x0FAF, 2, RAX, RCX);
+    }
+    if (sub == 2) {   /* SMLALxy: RdHi = rd, RdLo = rn */
+        em_rr(x, 1, 0, 0x63, 1, RAX, RAX);       /* movsxd rax, eax */
+        ld32(x, RDX, RBX, GR(rd));
+        shift64_ri(x, SH_SHL, RDX, 32);
+        ld32(x, RCX, RBX, GR(rn));
+        em_rr(x, 1, 0, 0x09, 1, RCX, RDX);       /* or rdx, rcx */
+        em_rr(x, 1, 0, 0x01, 1, RDX, RAX);       /* add rax, rdx */
+        st32(x, RAX, RBX, GR(rn));
+        shift64_ri(x, SH_SHR, RAX, 32);
+    } else if (acc) {
+        alu_rm(x, ALU_ADD, RAX, RBX, GR(rn));
+        u8 *no = jcc32(x, CC_NO);
+        or_q(x);
+        patch(x, no, x->p);
+    }
+    st32(x, RAX, RBX, GR(rd));
+    patch(x, skip, x->p);
+    j->nnative++;
+    return 1;
+}
+
+static int arm_misc(J *j, u32 op) {
+    X *x = &j->x;
+    u32 b74 = (op >> 4) & 15, sub = (op >> 21) & 3;
+    int rd = (op >> 12) & 15, rm = op & 15;
+    if (b74 & 8) return arm_smulxy(j, op);
+    if ((op & 0x0FF000D0u) == 0x01200010u) return arm_bx(j, op);   /* BX, BLX */
+    if (b74 == 0 && !(sub & 1)) {   /* MRS */
+        if (rd == 15) return 0;
+        u8 *skip = cond_skip(j, op >> 28);
+        ld32(x, RAX, RBX, OFF(cpsr));
+        alu_ri(x, ALU_AND, RAX, ~0x1Fu);
+        alu_ri(x, ALU_OR, RAX, PSR_USR);
+        st32(x, RAX, RBX, GR(rd));
+        patch(x, skip, x->p);
+        j->nnative++;
+        return 1;
+    }
+    if (b74 == 0) {                 /* MSR register */
+        u32 mask = msr_mask(op);
+        if (mask) {
+            u8 *skip = cond_skip(j, op >> 28);
+            ld_guest(j, RAX, rm);
+            alu_ri(x, ALU_AND, RAX, mask);
+            ld32(x, RDX, RBX, OFF(cpsr));
+            alu_ri(x, ALU_AND, RDX, ~mask);
+            alu_rr(x, ALU_OR, RDX, RAX);
+            st32(x, RDX, RBX, OFF(cpsr));
+            patch(x, skip, x->p);
+        }
+        j->nnative++;
+        return 1;
+    }
+    if (b74 == 1 && sub == 3) {     /* CLZ */
+        if (rd == 15 || rm == 15) return 0;
+        u8 *skip = cond_skip(j, op >> 28);
+        ld32(x, RCX, RBX, GR(rm));
+        em_rr(x, 0, 0, 0x0FBD, 2, RDX, RCX);   /* bsr edx, ecx: ZF when zero */
+        mov_ri(x, RAX, 63);
+        em_rr(x, 0, 0, 0x0F44, 2, RDX, RAX);   /* cmovz edx, eax */
+        alu_ri(x, ALU_XOR, RDX, 31);
+        st32(x, RDX, RBX, GR(rd));
+        patch(x, skip, x->p);
+        j->nnative++;
+        return 1;
+    }
+    return 0;
+}
+
+/* ── ARM media ── */
+
+/* parallel add/subtract. kind: 1 S, 2 Q, 3 SH, 5 U, 6 UQ, 7 UH. Lanes are widened (bytes to
+ * words, halfwords to dwords) so every result is exact, then narrowed. */
+static int arm_parallel(J *j, u32 op) {
+    X *x = &j->x;
+    int rd = (op >> 12) & 15, rn = (op >> 16) & 15, rm = op & 15;
+    int kind = (op >> 20) & 7, fn = (op >> 5) & 7;
+    if (kind == 0 || kind == 4 || fn == 5 || fn == 6 || rd == 15) return 0;
+    int sgn = kind < 4, w8 = fn >= 4;
+    u8 *skip = cond_skip(j, op >> 28);
+    ld_guest(j, RAX, rn);
+    ld_guest(j, RCX, rm);
+    if (fn == 1 || fn == 2) shift_ri(x, SH_ROR, RCX, 16);   /* ASX, SAX: halves swapped */
+    movd_xr(x, 0, RAX);
+    movd_xr(x, 1, RCX);
+    u32 unpk = w8 ? 0x60 : 0x61;   /* punpcklbw / punpcklwd */
+    if (sgn) {
+        sse(x, unpk, 0, 0);
+        sse(x, unpk, 1, 1);
+        sse_sh(x, w8 ? 0x71 : 0x72, 4, 0, w8 ? 8 : 16);
+        sse_sh(x, w8 ? 0x71 : 0x72, 4, 1, w8 ? 8 : 16);
+    } else {
+        sse(x, 0xEF, 5, 5);        /* pxor: zero */
+        sse(x, unpk, 0, 5);
+        sse(x, unpk, 1, 5);
+    }
+    if (w8) {
+        sse(x, fn == 4 ? 0xFD : 0xF9, 0, 1);   /* paddw / psubw */
+    } else if (fn == 0) {
+        sse(x, 0xFE, 0, 1);                    /* paddd */
+    } else if (fn == 3) {
+        sse(x, 0xFA, 0, 1);                    /* psubd */
+    } else {
+        sse(x, 0x6F, 2, 0);                    /* movdqa xmm2, xmm0 */
+        sse(x, 0xFE, 2, 1);                    /* sums */
+        sse(x, 0xFA, 0, 1);                    /* differences */
+        sse(x, 0x62, 0, 2);                    /* punpckldq: d0 s0 d1 s1 */
+        sse(x, 0x70, 0, 0);                    /* pshufd: ASX d0 s1, SAX s0 d1 */
+        b1(x, fn == 1 ? 0x0C : 0x09);
+    }
+    if (kind == 1 || kind == 5) {   /* GE */
+        if (w8) {
+            int uadd = !sgn && fn == 4;   /* GE = carry out (bit 8); otherwise r >= 0 */
+            sse(x, 0x6F, 2, 0);
+            if (uadd) sse_sh(x, 0x71, 6, 2, 7);
+            sse_sh(x, 0x71, 4, 2, 15);
+            sse(x, 0x63, 2, 2);                        /* packsswb */
+            em_rr(x, 0, 1, 0x0FD7, 2, RDX, 2);         /* pmovmskb edx, xmm2 */
+            alu_ri(x, ALU_AND, RDX, 15);
+            if (!uadd) alu_ri(x, ALU_XOR, RDX, 15);
+        } else {
+            em_rr(x, 1, 1, 0x0F7E, 2, 0, RDX);         /* movq rdx, xmm0 */
+            for (int i = 0; i < 2; i++) {
+                int add = fn == 0 || (fn == 1 && i == 1) || (fn == 2 && i == 0);
+                int carry = !sgn && add;
+                em_rr(x, 1, 0, 0x0FBA, 2, 4, RDX);     /* bt rdx, bit */
+                b1(x, (u32)((carry ? 16 : 31) + 32 * i));
+                setcc(x, carry ? CC_C : CC_NC, i ? R9 : R8);
+            }
+            movzx8(x, R8, R8);
+            movzx8(x, R9, R9);
+            em_mem(x, 0, 0, 0x8D, 1, RDX, R8, R9, 2, 0);    /* lea edx, [r8 + r9*4] */
+            em_mem(x, 0, 0, 0x8D, 1, RDX, RDX, RDX, 1, 0);  /* lea edx, [rdx + rdx*2] */
+        }
+        alu_mi(x, 0, ALU_AND, RBX, OFF(cpsr), ~PSR_GE);
+        shift_ri(x, SH_SHL, RDX, 16);
+        em_mem(x, 0, 0, 0x09, 1, RDX, RBX, -1, 0, OFF(cpsr));   /* or [cpsr], edx */
+    }
+    if (w8) {
+        if (kind == 3 || kind == 7) sse_sh(x, 0x71, 4, 0, 1);
+        if (kind == 2) {
+            sse(x, 0x63, 0, 0);            /* packsswb */
+        } else if (kind == 6) {
+            sse(x, 0x67, 0, 0);            /* packuswb */
+        } else {
+            sse_sh(x, 0x71, 6, 0, 8);
+            sse_sh(x, 0x71, 2, 0, 8);
+            sse(x, 0x67, 0, 0);
+        }
+    } else {
+        if (kind == 3 || kind == 7) sse_sh(x, 0x72, 4, 0, 1);
+        if (kind == 2) {
+            sse(x, 0x6B, 0, 0);            /* packssdw */
+        } else if (kind == 6) {            /* no packusdw in SSE2: bias by -32768 */
+            sse(x, 0x76, 3, 3);            /* pcmpeqd */
+            sse_sh(x, 0x72, 6, 3, 15);
+            sse(x, 0xFE, 0, 3);
+            sse(x, 0x6B, 0, 0);
+            sse(x, 0x75, 3, 3);            /* pcmpeqw */
+            sse_sh(x, 0x71, 6, 3, 15);
+            sse(x, 0xEF, 0, 3);
+        } else {
+            sse_sh(x, 0x72, 6, 0, 16);
+            sse_sh(x, 0x72, 4, 0, 16);
+            sse(x, 0x6B, 0, 0);
+        }
+    }
+    movd_rx(x, RAX, 0);
+    st32(x, RAX, RBX, GR(rd));
+    patch(x, skip, x->p);
+    j->nnative++;
+    return 1;
+}
+
+/* PKH, SSAT/USAT, SEL, extends, REV (bits 24-23 = 01) */
+static int arm_pack_sat(J *j, u32 op) {
+    X *x = &j->x;
+    int rd = (op >> 12) & 15, rn = (op >> 16) & 15, rm = op & 15;
+    u32 o1 = (op >> 20) & 7, o2 = (op >> 5) & 7, amt = (op >> 7) & 31;
+    if (rd == 15) return 0;
+    u32 sel = o1 << 3 | o2;
+    int pkh = o1 == 0 && !(o2 & 1), sat = (o1 & 2) && !(o2 & 1);
+    if (!pkh && !sat) {
+        switch (sel) {
+        case 0x05: case 0x03: case 0x13: case 0x19: case 0x1B: case 0x1D: case 0x23:
+        case 0x33: case 0x3B: case 0x3D: break;
+        default: return 0;   /* SSAT16, USAT16, undefined */
+        }
+    }
+    u8 *skip = cond_skip(j, op >> 28);
+    if (pkh || sat) {
+        ld_guest(j, RCX, rm);
+        if (op & (1u << 6)) shift_ri(x, SH_SAR, RCX, amt ? amt : 31);
+        else if (amt) shift_ri(x, SH_SHL, RCX, amt);
+    }
+    if (pkh) {
+        ld_guest(j, RAX, rn);
+        if (op & (1u << 6)) {   /* PKHTB */
+            alu_ri(x, ALU_AND, RAX, 0xFFFF0000u);
+            em_rr(x, 0, 0, 0x0FB7, 2, RCX, RCX);   /* movzx ecx, cx */
+        } else {
+            em_rr(x, 0, 0, 0x0FB7, 2, RAX, RAX);
+            alu_ri(x, ALU_AND, RCX, 0xFFFF0000u);
+        }
+        alu_rr(x, ALU_OR, RAX, RCX);
+    } else if (sat) {
+        int bits = (int)((op >> 16) & 31);
+        if (o1 & 4) {   /* USAT: 0 .. 2^bits - 1 */
+            u32 hi = (u32)(((u64)1 << bits) - 1);
+            test_rr(x, RCX, RCX);
+            u8 *pos = jcc32(x, CC_NS);
+            alu_rr(x, ALU_XOR, RCX, RCX);
+            or_q(x);
+            u8 *d1 = jmp32(x);
+            patch(x, pos, x->p);
+            alu_ri(x, ALU_CMP, RCX, hi);
+            u8 *ok = jcc32(x, CC_BE);
+            mov_ri(x, RCX, hi);
+            or_q(x);
+            patch(x, d1, x->p);
+            patch(x, ok, x->p);
+        } else if (bits + 1 < 32) {   /* SSAT: bits + 1 wide */
+            u32 hi = (1u << bits) - 1, lo = 0u - (1u << bits);
+            alu_ri(x, ALU_CMP, RCX, hi);
+            u8 *le = jcc32(x, CC_LE);
+            mov_ri(x, RCX, hi);
+            or_q(x);
+            u8 *d1 = jmp32(x);
+            patch(x, le, x->p);
+            alu_ri(x, ALU_CMP, RCX, lo);
+            u8 *ge = jcc32(x, CC_GE);
+            mov_ri(x, RCX, lo);
+            or_q(x);
+            patch(x, d1, x->p);
+            patch(x, ge, x->p);
+        }
+        mov_rr(x, RAX, RCX);
+    } else if (sel == 0x05) {   /* SEL */
+        ld32(x, RDX, RBX, OFF(cpsr));
+        shift_ri(x, SH_SHR, RDX, 16);
+        alu_ri(x, ALU_AND, RDX, 15);
+        em_rr(x, 0, 0, 0x69, 1, RDX, RDX);   /* imul edx, edx: GE bit i to bit 8i */
+        b4(x, 0x00204081u);
+        alu_ri(x, ALU_AND, RDX, 0x01010101u);
+        em_rr(x, 0, 0, 0x69, 1, RDX, RDX);
+        b4(x, 0xFF);
+        ld_guest(j, RAX, rn);
+        ld_guest(j, RCX, rm);
+        alu_rr(x, ALU_XOR, RAX, RCX);
+        alu_rr(x, ALU_AND, RAX, RDX);
+        alu_rr(x, ALU_XOR, RAX, RCX);
+    } else if (sel == 0x19 || sel == 0x1D || sel == 0x3D) {   /* REV, REV16, REVSH */
+        ld_guest(j, RAX, rm);
+        bswap(x, RAX);
+        if (sel == 0x1D) shift_ri(x, SH_ROR, RAX, 16);
+        if (sel == 0x3D) shift_ri(x, SH_SAR, RAX, 16);
+    } else {   /* extends, with an add unless rn is the pc */
+        u32 rot = ((op >> 10) & 3) * 8;
+        ld_guest(j, RCX, rm);
+        if (rot) shift_ri(x, SH_ROR, RCX, rot);
+        if (sel == 0x03 || sel == 0x23) {   /* SXTB16, UXTB16: per halfword */
+            movd_xr(x, 0, RCX);
+            sse_sh(x, 0x71, 6, 0, 8);
+            sse_sh(x, 0x71, sel == 0x03 ? 4 : 2, 0, 8);
+            if (rn != 15) {
+                em_mem(x, 0, 1, 0x0F6E, 2, 1, RBX, -1, 0, GR(rn));   /* movd xmm1, [rn] */
+                sse(x, 0xFD, 0, 1);                                   /* paddw */
+            }
+            movd_rx(x, RAX, 0);
+        } else {
+            u32 ext = sel == 0x13 ? 0x0FBE : sel == 0x1B ? 0x0FBF : sel == 0x33 ? 0x0FB6 : 0x0FB7;
+            em_rr(x, 0, 0, ext, 2, RAX, RCX);
+            if (rn != 15) alu_rm(x, ALU_ADD, RAX, RBX, GR(rn));
+        }
+    }
+    st32(x, RAX, RBX, GR(rd));
+    patch(x, skip, x->p);
+    j->nnative++;
+    return 1;
+}
+
+/* ── CP15 from user mode: the thread pointers and the barriers ── */
+
+static int arm_cp15(J *j, u32 op) {
+    X *x = &j->x;
+    int load = (op >> 20) & 1, rd = (op >> 12) & 15;
+    u32 crn = (op >> 16) & 15, crm = op & 15, op1 = (op >> 21) & 7, op2 = (op >> 5) & 7;
+    if (op1 == 0 && crn == 7 && !load &&
+        ((crm == 5 && op2 == 4) || (crm == 10 && (op2 == 4 || op2 == 5)))) {
+        j->nnative++;   /* prefetch flush, DSB, DMB: nothing to do */
+        return 1;
+    }
+    if (op1 != 0 || crn != 13 || crm != 0) return 0;
+    if (!(op2 == 3 && load) && op2 != 2) return 0;
+    if (load && rd == 15) return 0;
+    u8 *skip = cond_skip(j, op >> 28);
+    if (load) {
+        ld32(x, RAX, RBX, op2 == 3 ? OFF(tls) : OFF(tpidrurw));
+        st32(x, RAX, RBX, GR(rd));
+    } else {
+        ld_guest(j, RAX, rd);
+        st32(x, RAX, RBX, OFF(tpidrurw));
+    }
+    patch(x, skip, x->p);
+    j->nnative++;
+    return 1;
+}
+
 /* ── what ends a block ── */
 
 static int arm_ends_block(u32 op) {
@@ -1050,34 +1541,54 @@ static int thumb_ends_block(u32 op) {
 }
 
 static int arm_native(J *j, u32 op) {
-    if (op >> 28 == 0xF) return 0;
+    if (op >> 28 == 0xF) {
+        if ((op & 0x0D70F000u) == 0x0550F000u && !((op & 0x02000010u) == 0x02000010u)) {
+            j->nnative++;   /* PLD */
+            return 1;
+        }
+        if (op == 0xF57FF01Fu) {   /* CLREX */
+            st_imm(&j->x, RBX, OFF(excl_valid), 0);
+            j->nnative++;
+            return 1;
+        }
+        return 0;
+    }
     u32 b74 = (op >> 4) & 15;
     switch ((op >> 25) & 7) {
     case 0:
         if ((b74 & 9) == 9) {
             if ((b74 & 6) == 0) {
-                if (((op >> 20) & 0x1F) < 0x10) return arm_mul(j, op);
+                u32 hi = (op >> 20) & 0x1F;
+                if (hi < 0x10) return arm_mul(j, op);
+                if (hi >= 0x18 && b74 == 9) return arm_excl(j, op);
                 return 0;
             }
             return arm_hdt(j, op);
         }
-        if ((op & 0x01900000u) == 0x01000000u) {
-            if ((op & 0x0FF000D0u) == 0x01200010u) return arm_bx(j, op);   /* BX, BLX */
-            return 0;
-        }
+        if ((op & 0x01900000u) == 0x01000000u) return arm_misc(j, op);
         return arm_dp(j, op);
     case 1:
-        if ((op & 0x01900000u) == 0x01000000u) return 0;
+        if ((op & 0x01B00000u) == 0x01000000u) return 0;
+        if ((op & 0x01B00000u) == 0x01200000u) return arm_msr_imm(j, op);
         return arm_dp(j, op);
     case 2:
         return arm_sdt(j, op);
     case 3:
-        if (b74 & 1) return 0;
+        if (b74 & 1) {
+            switch ((op >> 23) & 3) {
+            case 0: return arm_parallel(j, op);
+            case 1: return arm_pack_sat(j, op);
+            default: return 0;
+            }
+        }
         return arm_sdt(j, op);
     case 4:
         return arm_bdt(j, op);
     case 5:
         return arm_branch(j, op);
+    case 7:
+        if (!((op >> 24) & 1) && (op & 0x10) && ((op >> 8) & 15) == 15) return arm_cp15(j, op);
+        return 0;
     default:
         return 0;
     }
