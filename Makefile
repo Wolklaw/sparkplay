@@ -57,7 +57,13 @@ build/n3ds_cpu_shim.so: tests/n3ds/cpu_shim.c $(N3DS_SRC) $(wildcard core/n3ds/*
 	@mkdir -p build
 	$(CC) $(N3DS_CFLAGS) -fPIC -shared -o $@ tests/n3ds/cpu_shim.c $(N3DS_SRC) -lm
 
+# Reads a 3DS game image and checks the loader on it: build/n3ds_info game.3ds [-l]
+n3ds-info: build/n3ds_info
+build/n3ds_info: tests/n3ds/n3ds_info.c $(N3DS_SRC) $(wildcard core/n3ds/*.h)
+	@mkdir -p build
+	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/n3ds_info.c $(N3DS_SRC) -lm
+
 clean:
 	rm -rf build
 
-.PHONY: all clean n3ds-shim
+.PHONY: all clean n3ds-shim n3ds-info
