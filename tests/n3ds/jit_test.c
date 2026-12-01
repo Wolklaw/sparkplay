@@ -130,8 +130,60 @@ static u32 rbase(void) {   /* base registers: mostly r0-r7, which hold addresses
     return rndn(8) ? rndn(8) : rndn(16);
 }
 
+/* VFP: data processing, compares and conversions, loads and stores, register moves.
+ * Doubles mostly keep D/N/M clear (set, they are undefined). */
+static u32 gen_vfp(void) {
+    u32 k = rndn(100), dbl = rndn(2);
+    u32 D = dbl && rndn(8) ? 0 : rndn(2), N = dbl && rndn(8) ? 0 : rndn(2);
+    u32 M = dbl && rndn(8) ? 0 : rndn(2);
+    u32 regs = D << 22 | rndn(16) << 12 | dbl << 8 | M << 5 | rndn(16);
+    if (k < 35) {   /* FMAC .. FDIV, and now and then the undefined ones above */
+        u32 opc = rndn(16) ? rndn(9) : rndn(16);
+        return 0x0E000A00u | (opc & 8) << 20 | (opc & 6) << 19 | (opc & 1) << 6 | N << 7 |
+               rndn(16) << 16 | regs;
+    }
+    if (k < 60) {   /* FCPY FABS FNEG FSQRT, compares, conversions */
+        static const u32 ext[] = {0, 1, 2, 3, 8, 9, 10, 11, 15, 16, 17, 24, 25, 26, 27};
+        u32 e = rndn(24) ? ext[rndn(sizeof ext / sizeof *ext)] : rndn(32);
+        return 0x0EB00A40u | (e >> 1) << 16 | (e & 1) << 7 | regs;
+    }
+    if (k < 78) {   /* FLDS/FSTS/FLDD/FSTD and FLDM/FSTM */
+        u32 L = rndn(2), rn = rndn(10) ? rbase() : rndn(3) ? 13 : 15, P, U, W, imm;
+        u32 f = rndn(5);
+        if (f < 3) {
+            P = 1, W = 0, U = rndn(2), imm = rndn(4) ? rndn(16) : rndn(256);
+        } else {
+            static const u32 puw[3][3] = {{0, 1, 0}, {0, 1, 1}, {1, 0, 1}};
+            u32 m = rndn(8) ? rndn(3) : rndn(2);
+            P = puw[m][0], U = puw[m][1], W = puw[m][2];
+            imm = rndn(10) ? (1 + rndn(8)) << dbl : rndn(256);
+            if (rndn(10) == 0) P = U = rndn(2);   /* undefined */
+        }
+        return 0x0C000A00u | P << 24 | U << 23 | D << 22 | W << 21 | L << 20 | rn << 16 |
+               rndn(16) << 12 | dbl << 8 | imm;
+    }
+    if (k < 86) {   /* FMDRR/FMRRD, FMSRR/FMRRS */
+        u32 rt = rndn(16) ? rreg() : 15, rt2 = rreg();
+        return 0x0C400A10u | rndn(2) << 20 | rt2 << 16 | rt << 12 | dbl << 8 |
+               (rndn(16) ? 0 : rndn(16)) << 4 | M << 5 | rndn(16);
+    }
+    if (k < 96) {   /* FMSR/FMRS, FMDLR/FMRDL/FMDHR/FMRDH */
+        u32 opc = dbl ? rndn(2) : rndn(8) ? 0 : rndn(8);
+        return 0x0E000A10u | opc << 21 | rndn(2) << 20 | rndn(16) << 16 | rreg() << 12 |
+               dbl << 8 | N << 7;
+    }
+    /* FMRX FPSCR, FMSTAT, FMXR FPSCR and FPEXC (which change the rounding, the length,
+     * whether the VFP is on), the other system registers */
+    u32 r = rndn(8);
+    if (r < 3) return 0x0EF10A10u | rreg() << 12;
+    if (r < 5) return 0x0EF1FA10u;
+    if (r < 7) return 0x0EE10A10u | rreg() << 12;
+    if (rndn(2)) return 0x0EE80A10u | rreg() << 12;
+    return 0x0EE00A10u | rndn(2) << 20 | rndn(16) << 16 | rreg() << 12;
+}
+
 static u32 gen_arm(u32 here, u32 code_end) {
-    u32 k = rndn(130), c = rcond() << 28;
+    u32 k = rndn(160), c = rcond() << 28;
     if (k < 28) {   /* data processing, immediate or shifted register */
         u32 opc = rndn(16), s = (opc >= 8 && opc <= 11) ? 1 : rndn(2);
         u32 rd = rndn(12) ? rndn(15) : 15;
@@ -247,6 +299,7 @@ static u32 gen_arm(u32 here, u32 code_end) {
         return 0xF750F000u | rndn(2) << 23 | rbase() << 16 | rndn(32) << 7 | rndn(4) << 5 |
                rndn(2) << 4 | rreg();
     }
+    if (k < 155) return c | gen_vfp();
     return rnd();
 }
 
@@ -265,6 +318,66 @@ static u16 gen_thumb(void) {
     if (k < 80) return (u16)(0x8000 | rndn(0x2000));          /* halfwords, sp loads */
     if (k < 84) return (u16)(0xC000 | rndn(0x1000));          /* LDMIA/STMIA */
     return (u16)rnd();
+}
+
+/* Values that find the edges: zeros, denormals, the smallest normal and its neighbours,
+ * infinities, quiet and signalling NaNs, the integer limits, small integers, the largest
+ * finite, values whose products underflow or overflow */
+static int near_tiny;   /* this round: values whose results land around the smallest normal */
+
+static u32 fp_single(void) {
+    static const u32 t[] = {0x00800000u, 0x80800000u, 0x3F7FFFFFu, 0x3F800001u, 0x007FFFFFu,
+        0x3F000000u, 0x00800001u, 0x3F800000u, 0x00FFFFFFu, 0x3EFFFFFFu};
+    if (near_tiny && rndn(4)) return t[rndn(sizeof t / sizeof *t)];
+    static const u32 v[] = {0, 0x80000000u, 1, 0x807FFFFFu, 0x007FFFFFu, 0x00800000u,
+        0x80800000u, 0x00800001u, 0x00400000u, 0x3F800000u, 0xBF800000u, 0x3F000000u,
+        0x3FC00000u, 0x40400000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u,
+        0x7F800001u, 0xFFA00000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x4F000000u, 0xCF000000u,
+        0x4EFFFFFFu, 0x4F800000u, 0x4F7FFFFFu, 0xCF000001u, 0x1F800000u, 0x20000000u,
+        0x1FFFFFFFu, 0x5F800000u, 0x3F7FFFFFu, 0x3EAAAAABu, 0xBF000000u, 0x3F000001u,
+        0x4B000000u, 0x4AFFFFFFu, 0x3F800001u, 0x34000000u, 0x3F7FFFFEu, 0x007FFFFEu,
+        0x33800000u};
+    u32 r = rndn(8);
+    if (r < 4) return v[rndn(sizeof v / sizeof *v)];
+    if (r < 6) {   /* a small whole or half number */
+        float f = (float)((s32)rndn(64) - 32) * (rndn(2) ? 1.0f : 0.5f);
+        u32 b;
+        memcpy(&b, &f, 4);
+        return b;
+    }
+    if (r == 6) return v[rndn(sizeof v / sizeof *v)] + rndn(5) - 2;
+    return rnd();
+}
+
+static u64 fp_double(void) {
+    static const u64 t[] = {0x0010000000000000ull, 0x8010000000000000ull,
+        0x3FEFFFFFFFFFFFFFull, 0x3FF0000000000001ull, 0x000FFFFFFFFFFFFFull,
+        0x3FE0000000000000ull, 0x0010000000000001ull, 0x3FF0000000000000ull,
+        0x001FFFFFFFFFFFFFull, 0x3FDFFFFFFFFFFFFFull};
+    if (near_tiny && rndn(4)) return t[rndn(sizeof t / sizeof *t)];
+    static const u64 v[] = {0, 0x8000000000000000ull, 1, 0x000FFFFFFFFFFFFFull,
+        0x0010000000000000ull, 0x8010000000000000ull, 0x0010000000000001ull,
+        0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x3FE0000000000000ull,
+        0x7FF0000000000000ull, 0xFFF0000000000000ull, 0x7FF8000000000000ull,
+        0x7FF0000000000001ull, 0xFFF4000000000000ull, 0x7FEFFFFFFFFFFFFFull,
+        0x41E0000000000000ull, 0xC1E0000000000000ull, 0x41DFFFFFFFC00000ull,
+        0x41EFFFFFFFE00000ull, 0x41F0000000000000ull, 0xC1E0000000200000ull,
+        0x3810000000000000ull, 0x380FFFFFF0000000ull, 0x380FFFFFE0000000ull,
+        0x36A0000000000000ull, 0x47EFFFFFE0000000ull, 0x47EFFFFFF0000000ull,
+        0x47F0000000000000ull, 0x2000000000000000ull, 0x5FF0000000000000ull,
+        0x3FF0000000000001ull, 0x3FD5555555555555ull, 0x3FF8000000000000ull,
+        0x3FE0000000000001ull, 0x4330000000000000ull, 0x3FEFFFFFFFFFFFFFull,
+        0x3FF0000000000002ull, 0x000FFFFFFFFFFFFEull, 0x3CA0000000000000ull};
+    u32 r = rndn(8);
+    if (r < 4) return v[rndn(sizeof v / sizeof *v)];
+    if (r < 6) {
+        double f = (double)((s32)rndn(64) - 32) * (rndn(2) ? 1.0 : 0.5);
+        u64 b;
+        memcpy(&b, &f, 8);
+        return b;
+    }
+    if (r == 6) return v[rndn(sizeof v / sizeof *v)] + rndn(5) - 2;
+    return (u64)rnd() << 32 | rnd();
 }
 
 /* ── one round ── */
@@ -304,7 +417,19 @@ static void setup(machine *a, machine *b, int thumb) {
     }
     c->r[13] = DATA_VA + 4096 * (1 + rndn(DATA_PAGES - 2)) + rndn(1024) * 4;
     c->cpsr = (rnd() & 0xF8000000u) | (rnd() & PSR_GE) | PSR_USR | (thumb ? PSR_T : 0);
-    for (int i = 0; i < 32; i++) c->vfp.s[i] = rnd();
+    near_tiny = rndn(6) == 0;
+    for (int i = 0; i < 16; i++) {
+        if (rndn(2)) {
+            c->vfp.d[i] = fp_double();
+        } else {
+            c->vfp.s[2 * i] = fp_single();
+            c->vfp.s[2 * i + 1] = fp_single();
+        }
+    }
+    /* rounding, flush-to-zero, default NaN, sometimes a short vector, some flags */
+    c->fpscr = (rnd() & 0xF0000000u) | rndn(4) << 22 | rndn(2) << 24 | rndn(2) << 25 |
+               (rndn(8) ? 0 : rndn(8) << 16 | rndn(4) << 20) | (rnd() & rnd() & 0x9Fu);
+    c->fpexc = rndn(16) ? 0x40000000u : 0;
     c->excl_valid = rndn(2);
     c->excl_addr = c->r[rndn(8)] & ~7u;
     c->tls = rnd();
@@ -366,10 +491,11 @@ static int same(const machine *a, const machine *b, char *why, size_t n) {
         snprintf(why, n, "excl_addr %08x vs %08x", x->excl_addr, y->excl_addr);
         return 0;
     }
-    if (memcmp(&x->vfp, &y->vfp, sizeof x->vfp)) {
-        snprintf(why, n, "vfp registers");
-        return 0;
-    }
+    for (int i = 0; i < 32; i++)
+        if (x->vfp.s[i] != y->vfp.s[i]) {
+            snprintf(why, n, "s%d %08x vs %08x", i, x->vfp.s[i], y->vfp.s[i]);
+            return 0;
+        }
     if (memcmp(a->data, b->data, sizeof a->data)) {
         snprintf(why, n, "data memory");
         return 0;
@@ -404,9 +530,15 @@ static void trace(machine *m, const machine *saved, s64 n) {
         int t = (m->cpu.cpsr & PSR_T) != 0;
         u32 pc = m->cpu.pc, op = 0;
         int ok = fetch(m, pc, t, &op);
-        fprintf(stderr, "  %08x: %0*x%s  r0-3 %08x %08x %08x %08x cpsr %08x\n", pc, t ? 4 : 8,
-                op, ok ? "" : " (unmapped)", m->cpu.r[0], m->cpu.r[1], m->cpu.r[2],
-                m->cpu.r[3], m->cpu.cpsr);
+        fprintf(stderr, "  %08x: %0*x%s  r0-3 %08x %08x %08x %08x cpsr %08x fpscr %08x\n", pc,
+                t ? 4 : 8, op, ok ? "" : " (unmapped)", m->cpu.r[0], m->cpu.r[1], m->cpu.r[2],
+                m->cpu.r[3], m->cpu.cpsr, m->cpu.fpscr);
+        if (getenv("JT_VFP"))
+            for (int i = 0; i < 32; i += 8)
+                fprintf(stderr, "      s%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", i,
+                        m->cpu.vfp.s[i], m->cpu.vfp.s[i + 1], m->cpu.vfp.s[i + 2],
+                        m->cpu.vfp.s[i + 3], m->cpu.vfp.s[i + 4], m->cpu.vfp.s[i + 5],
+                        m->cpu.vfp.s[i + 6], m->cpu.vfp.s[i + 7]);
         arm11_run(&m->cpu, 1);
     }
 }

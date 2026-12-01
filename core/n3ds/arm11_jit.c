@@ -333,13 +333,14 @@ static void epilogue(X *x) {
 /* ───────────────────────── block compiler ───────────────────────── */
 
 typedef struct {
-    u8 *from[4];
+    u8 *from[10];
     int nfrom;
     u32 op;
     arm11_op fn;
     u32 pc, next, r15;
     u32 pend;
     int term;
+    int fpclear;   /* clears the host's floating-point flags first (VFP) */
     u8 *join;
 } slow;
 
@@ -355,6 +356,7 @@ typedef struct {
     slow slows[MAX_SLOW];
     int nslow;
     u32 nnative, ncalled;
+    int vfp_on, vec_off;   /* already checked in this block: VFP enabled, FPSCR.LEN == 0 */
 } J;
 
 static void flush_ticks(J *j, u32 n) {
@@ -456,6 +458,7 @@ static void emit_called(J *j, u32 op, int term) {
     patch(x, skip, x->p);
     j->pend = 1;
     j->ncalled++;
+    j->vfp_on = j->vec_off = 0;   /* it may have changed FPEXC or FPSCR */
 }
 
 /* The out-of-line way for a native instruction: the interpreter does all of it */
@@ -478,13 +481,18 @@ static slow *new_slow(J *j, u32 op, int term) {
 
 static void slow_from(J *j, slow *s, int cc) {
     u8 *at = jcc32(&j->x, cc);
-    if (s->nfrom < 4) s->from[s->nfrom++] = at;
+    if (s->nfrom < (int)(sizeof s->from / sizeof s->from[0])) s->from[s->nfrom++] = at;
     else j->x.bad = 1;
 }
 
 static void emit_slow(J *j, slow *s) {
     X *x = &j->x;
     for (int i = 0; i < s->nfrom; i++) patch(x, s->from[i], x->p);
+    if (s->fpclear) {
+        em_mem(x, 0, 0, 0x0FAE, 2, 3, RSP, -1, 0, 0);    /* stmxcsr [rsp] */
+        alu_mi(x, 0, ALU_AND, RSP, 0, ~0x3Fu);
+        em_mem(x, 0, 0, 0x0FAE, 2, 2, RSP, -1, 0, 0);    /* ldmxcsr [rsp] */
+    }
     st_imm(x, RBX, GR(15), s->r15);
     st_imm(x, RBX, OFF(pc), s->next);
     flush_ticks(j, s->pend);
@@ -1466,6 +1474,416 @@ static int arm_cp15(J *j, u32 op) {
     return 1;
 }
 
+/* ── VFP ──
+ * The host's SSE does the arithmetic under the guest's rounding mode and flush-to-zero,
+ * which vfp_host_enter loaded for the whole run, as the interpreter (vfp.c) does. What
+ * x86 does differently from ARM is left to the interpreter: an operation goes the slow
+ * way on a NaN result, a result of exactly the smallest normal (tininess), an underflow
+ * in flush-to-zero mode, an out-of-range conversion, a short vector or a disabled VFP.
+ * Nothing is written before every check has passed, so the slow way can redo all of it.
+ * Each operation's exception flags go into FPSCR straight after it, as sync_flags does:
+ * so the host's sticky flags only ever hold flags FPSCR already has, and taking them
+ * again (here or in the interpreter) changes nothing. The way to the interpreter clears
+ * what the host raised for the operation, which in flush-to-zero mode would otherwise
+ * turn the interpreter's flags for it into the wrong ones. */
+
+#define VS(n) (OFF(vfp) + 4 * (s32)(n))
+
+static s32 vreg(int dbl, int n) { return dbl ? VS(2 * n) : VS(n); }
+
+/* F3 (single) or F2 (double) 0F opc: reg, [rbx + disp]. w: a 64-bit integer operand */
+static void sse_m(X *x, int dbl, u32 opc, int w, int reg, s32 disp) {
+    b1(x, dbl ? 0xF2 : 0xF3);
+    em_mem(x, w, 0, 0x0F00u | opc, 2, reg, RBX, -1, 0, disp);
+}
+
+static void sse_r(X *x, int dbl, u32 opc, int w, int reg, int rm) {
+    b1(x, dbl ? 0xF2 : 0xF3);
+    em_rr(x, w, 0, 0x0F00u | opc, 2, reg, rm);
+}
+
+/* movd/movq between an integer register and an xmm register */
+static void movx_rx(X *x, int dbl, int r, int xr) { em_rr(x, dbl, 1, 0x0F7E, 2, xr, r); }
+static void movx_xr(X *x, int dbl, int xr, int r) { em_rr(x, dbl, 1, 0x0F6E, 2, xr, r); }
+
+static void ldv(X *x, int dbl, int r, s32 disp) { em_mem(x, dbl, 0, 0x8B, 1, r, RBX, -1, 0, disp); }
+static void stv(X *x, int dbl, int r, s32 disp) { em_mem(x, dbl, 0, 0x89, 1, r, RBX, -1, 0, disp); }
+
+static void sign_flip(X *x, int dbl, int r) {
+    if (dbl) {
+        em_rr(x, 1, 0, 0x0FBA, 2, 7, r);   /* btc r, 63 */
+        b1(x, 63);
+    } else {
+        alu_ri(x, ALU_XOR, r, 0x80000000u);
+    }
+}
+
+/* VFP enabled, and for data processing no short vector (FPSCR.LEN): once a block, while
+ * nothing called since can have changed FPEXC or FPSCR. So that later instructions can
+ * count on it, a failed check runs the instruction through the interpreter and ends the
+ * block; and a check in a conditional instruction may not have run, so only an
+ * unconditional one counts. */
+static void vfp_guard(J *j, u32 op, int vec) {
+    X *x = &j->x;
+    int always = op >> 28 >= 0xE, on = !j->vfp_on, len = vec && !j->vec_off;
+    if (!on && !len) return;
+    slow *g = new_slow(j, op, 1);
+    if (on) {
+        bt_mi(x, RBX, OFF(fpexc), 30);
+        slow_from(j, g, CC_NC);
+        if (always) j->vfp_on = 1;
+    }
+    if (len) {
+        em_mem(x, 0, 0, 0xF7, 1, 0, RBX, -1, 0, OFF(fpscr));   /* test [fpscr], LEN */
+        b4(x, 0x70000);
+        slow_from(j, g, CC_NZ);
+        if (always) j->vec_off = 1;
+    }
+}
+
+/* MXCSR to [rsp] (free between calls); uf: an underflow is possible, which in
+ * flush-to-zero mode goes slow (the interpreter keeps a flushed result's flags apart) */
+static void fp_flags_read(J *j, slow *s, int uf) {
+    X *x = &j->x;
+    em_mem(x, 0, 0, 0x0FAE, 2, 3, RSP, -1, 0, 0);   /* stmxcsr [rsp] */
+    if (!uf) return;
+    em_mem(x, 0, 0, 0xF6, 1, 0, RSP, -1, 0, 0);     /* test byte [rsp], UE */
+    b1(x, 0x10);
+    u8 *ok = jcc32(x, CC_Z);
+    bt_mi(x, RBX, OFF(fpscr), 24);
+    slow_from(j, s, CC_C);
+    patch(x, ok, x->p);
+}
+
+/* the flags read into FPSCR: IE IOC, ZE DZC, OE OFC, UE UFC, PE IXC (DE has none) */
+static void fp_flags_map(J *j) {
+    X *x = &j->x;
+    ld32(x, RAX, RSP, 0);
+    mov_rr(x, RCX, RAX);
+    alu_ri(x, ALU_AND, RCX, 1);
+    shift_ri(x, SH_SHR, RAX, 1);
+    alu_ri(x, ALU_AND, RAX, 0x1E);
+    alu_rr(x, ALU_OR, RAX, RCX);
+    em_mem(x, 0, 0, 0x09, 1, RAX, RBX, -1, 0, OFF(fpscr));   /* or [fpscr], eax */
+}
+
+/* the result in eax/rax: a NaN goes slow, and with tiny so does +-the smallest normal */
+static void fp_check(J *j, slow *s, int dbl, int tiny) {
+    X *x = &j->x;
+    if (dbl) {
+        em_mem(x, 1, 0, 0x8D, 1, RCX, RAX, RAX, 0, 0);   /* lea rcx, [rax + rax] */
+        mov_ri64(x, RDX, 0xFFE0000000000000ull);
+        em_rr(x, 1, 0, 0x39, 1, RDX, RCX);               /* cmp rcx, rdx */
+        slow_from(j, s, CC_A);
+        if (tiny) {
+            mov_ri64(x, RDX, 0x0020000000000000ull);
+            em_rr(x, 1, 0, 0x39, 1, RDX, RCX);
+            slow_from(j, s, CC_Z);
+        }
+    } else {
+        em_mem(x, 0, 0, 0x8D, 1, RCX, RAX, RAX, 0, 0);   /* lea ecx, [rax + rax] */
+        alu_ri(x, ALU_CMP, RCX, 0xFF000000u);
+        slow_from(j, s, CC_A);
+        if (tiny) {
+            alu_ri(x, ALU_CMP, RCX, 0x01000000u);
+            slow_from(j, s, CC_Z);
+        }
+    }
+}
+
+static int vfp_end(J *j, slow *s, u8 *skip) {
+    s->join = j->x.p;
+    patch(&j->x, skip, j->x.p);
+    j->nnative++;
+    return 1;
+}
+
+/* FLDS/FSTS/FLDD/FSTD, FLDM/FSTM */
+static int arm_vfp_ldst(J *j, u32 op) {
+    X *x = &j->x;
+    int dbl = (op >> 8) & 1;
+    int P = (op >> 24) & 1, U = (op >> 23) & 1, W = (op >> 21) & 1, L = (op >> 20) & 1;
+    int rn = (op >> 16) & 15;
+    u32 imm = op & 0xFF, D = (op >> 22) & 1, Fd = (op >> 12) & 15;
+    if (dbl && D) return 0;
+    int first = dbl ? (int)Fd * 2 : (int)(Fd << 1 | D);
+    u32 words;
+    s32 at, wb = 0;   /* the address and the written-back base, from the base */
+    if (P && !W) {
+        words = dbl ? 2 : 1;
+        at = U ? (s32)(imm * 4) : -(s32)(imm * 4);
+    } else {
+        if (P == U) return 0;
+        words = dbl ? imm & ~1u : imm;
+        if (words == 0 || first + (int)words > 32) return 0;
+        at = P ? -(s32)(imm * 4) : 0;
+        wb = W && rn != 15;
+    }
+    u8 *skip = cond_skip(j, op >> 28);
+    slow *s = new_slow(j, op, 0);
+    vfp_guard(j, op, 0);
+    if (rn == 15) {
+        mov_ri(x, RAX, ((j->pc + 8) & ~3u) + (u32)at);
+    } else {
+        ld_guest(j, RAX, rn);
+        if (wb) lea32(x, R10, RAX, U ? (s32)(imm * 4) : -(s32)(imm * 4));
+        if (at) lea32(x, RAX, RAX, at);
+    }
+    fast_addr(j, s, !L, words * 4);
+    for (u32 i = 0; i < words;) {
+        int two = words - i >= 2;
+        s32 host = (s32)(4 * i), reg = VS(first + (int)i);
+        if (L) {
+            em_mem(x, two, 0, 0x8B, 1, R11, RCX, RDX, 0, host);
+            stv(x, two, R11, reg);
+        } else {
+            ldv(x, two, R11, reg);
+            em_mem(x, two, 0, 0x89, 1, R11, RCX, RDX, 0, host);
+        }
+        i += two ? 2 : 1;
+    }
+    /* VFP stores leave the exclusive monitor alone, as in vfp.c (ARMv6 lets either be) */
+    if (wb) st32(x, R10, RBX, GR(rn));
+    return vfp_end(j, s, skip);
+}
+
+/* FMDRR/FMRRD, FMSRR/FMRRS */
+static int arm_vfp_two_reg(J *j, u32 op) {
+    X *x = &j->x;
+    int dbl = (op >> 8) & 1, L = (op >> 20) & 1;
+    int rt = (op >> 12) & 15, rt2 = (op >> 16) & 15;
+    u32 Fm = op & 15, M = (op >> 5) & 1;
+    if ((op & 0xD0) != 0x10 || rt == 15 || rt2 == 15) return 0;
+    if (dbl && M) return 0;
+    int lo = dbl ? (int)Fm * 2 : (int)(Fm << 1 | M);
+    if (lo == 31) return 0;
+    u8 *skip = cond_skip(j, op >> 28);
+    slow *s = new_slow(j, op, 0);
+    vfp_guard(j, op, 0);
+    if (L) {
+        ld32(x, RAX, RBX, VS(lo));
+        ld32(x, RCX, RBX, VS(lo + 1));
+        st32(x, RAX, RBX, GR(rt));
+        st32(x, RCX, RBX, GR(rt2));
+    } else {
+        ld32(x, RAX, RBX, GR(rt));
+        ld32(x, RCX, RBX, GR(rt2));
+        st32(x, RAX, RBX, VS(lo));
+        st32(x, RCX, RBX, VS(lo + 1));
+    }
+    return vfp_end(j, s, skip);
+}
+
+/* FMSR/FMRS, FMDLR/FMRDL/FMDHR/FMRDH, FMRX FPSCR, FMSTAT (FMXR and FPEXC are called) */
+static int arm_vfp_xfer(J *j, u32 op) {
+    X *x = &j->x;
+    int dbl = (op >> 8) & 1, L = (op >> 20) & 1, rd = (op >> 12) & 15;
+    u32 opc = (op >> 21) & 7, Fn = (op >> 16) & 15, N = (op >> 7) & 1;
+    int reg = -1;
+    if (!dbl && opc == 7) {
+        if (!L || Fn != 1) return 0;
+    } else if (!dbl && opc == 0) {
+        reg = (int)(Fn << 1 | N);
+    } else if (dbl && opc <= 1 && !N) {
+        reg = (int)(Fn * 2 + opc);
+    } else {
+        return 0;
+    }
+    if (reg >= 0 && L && rd == 15) return 0;
+    u8 *skip = cond_skip(j, op >> 28);
+    slow *s = new_slow(j, op, 0);
+    vfp_guard(j, op, 0);
+    if (reg < 0) {   /* FMRX FPSCR: every flag so far is in it already */
+        ld32(x, RAX, RBX, OFF(fpscr));
+        if (rd == 15) {   /* FMSTAT */
+            alu_ri(x, ALU_AND, RAX, 0xF0000000u);
+            ld32(x, RCX, RBX, OFF(cpsr));
+            alu_ri(x, ALU_AND, RCX, 0x0FFFFFFFu);
+            alu_rr(x, ALU_OR, RCX, RAX);
+            st32(x, RCX, RBX, OFF(cpsr));
+        } else {
+            st32(x, RAX, RBX, GR(rd));
+        }
+    } else if (L) {
+        ld32(x, RAX, RBX, VS(reg));
+        st32(x, RAX, RBX, GR(rd));
+    } else {
+        ld_guest(j, RAX, rd);
+        st32(x, RAX, RBX, VS(reg));
+    }
+    return vfp_end(j, s, skip);
+}
+
+/* compares and conversions */
+static int vfp_scalar(J *j, u32 op, u32 ext, int dbl) {
+    X *x = &j->x;
+    u32 Fd = (op >> 12) & 15, Fm = op & 15, D = (op >> 22) & 1, M = (op >> 5) & 1;
+    int sd = (int)(Fd << 1 | D), sm = (int)(Fm << 1 | M);
+    switch (ext) {
+    case 0x08: case 0x09: case 0x0A: case 0x0B:
+        if (dbl && (D || (!(ext & 2) && M))) return 0;
+        break;
+    case 0x0F:
+        if (dbl ? M : D) return 0;
+        break;
+    case 0x10: case 0x11:
+        if (dbl && D) return 0;
+        break;
+    case 0x18: case 0x19: case 0x1A: case 0x1B:
+        if (dbl && M) return 0;
+        break;
+    default:
+        return 0;
+    }
+    u8 *skip = cond_skip(j, op >> 28);
+    slow *s = new_slow(j, op, 0);
+    s->fpclear = 1;
+    vfp_guard(j, op, 0);
+    s32 dd = dbl ? VS(2 * Fd) : VS(sd), mm = dbl ? VS(2 * Fm) : VS(sm);
+    if (ext <= 0x0B) {   /* FCMP{E}{Z}: unordered goes slow; NZCV = 0110 eq, 1000 lt, 0010 gt */
+        sse_m(x, dbl, 0x10, 0, 0, dd);
+        if (ext & 2) {
+            sse(x, 0xEF, 1, 1);                        /* pxor xmm1, xmm1 */
+            em_rr(x, 0, dbl, 0x0F2E, 2, 0, 1);         /* ucomis xmm0, xmm1 */
+        } else {
+            em_mem(x, 0, dbl, 0x0F2E, 2, 0, RBX, -1, 0, mm);
+        }
+        slow_from(j, s, CC_P);
+        setcc(x, CC_C, RCX);
+        setcc(x, CC_Z, RDX);
+        movzx8(x, RCX, RCX);
+        movzx8(x, RDX, RDX);
+        em_mem(x, 0, 0, 0x8D, 1, RAX, RCX, RCX, 1, 0);   /* lea eax, [rcx + rcx*2] */
+        alu_rr(x, ALU_ADD, RAX, RAX);
+        em_mem(x, 0, 0, 0x8D, 1, RAX, RAX, RDX, 2, 2);   /* lea eax, [rax + rdx*4 + 2] */
+        shift_ri(x, SH_SHL, RAX, 28);
+        ld32(x, RCX, RBX, OFF(fpscr));
+        alu_ri(x, ALU_AND, RCX, 0x0FFFFFFFu);
+        alu_rr(x, ALU_OR, RCX, RAX);
+        st32(x, RCX, RBX, OFF(fpscr));
+    } else if (ext == 0x0F) {
+        if (dbl) {   /* FCVTSD: double to single */
+            sse_m(x, 1, 0x5A, 0, 0, mm);
+            fp_flags_read(j, s, 1);
+            movx_rx(x, 0, RAX, 0);
+            fp_check(j, s, 0, 1);
+            st32(x, RAX, RBX, VS(sd));
+            fp_flags_map(j);
+        } else {     /* FCVTDS: single to double, exact */
+            sse_m(x, 0, 0x5A, 0, 0, mm);
+            movx_rx(x, 1, RAX, 0);
+            fp_check(j, s, 1, 0);
+            st64(x, RAX, RBX, VS(2 * Fd));
+        }
+    } else if (ext <= 0x11) {   /* FUITO, FSITO */
+        if (ext & 1) {
+            sse_m(x, dbl, 0x2A, 0, 0, VS(sm));            /* cvtsi2s xmm0, dword [Sm] */
+        } else {
+            ld32(x, RAX, RBX, VS(sm));
+            sse_r(x, dbl, 0x2A, 1, 0, RAX);               /* cvtsi2s xmm0, rax */
+        }
+        movx_rx(x, dbl, RAX, 0);
+        if (dbl) {   /* exact */
+            st64(x, RAX, RBX, VS(2 * Fd));
+        } else {
+            fp_flags_read(j, s, 0);
+            st32(x, RAX, RBX, VS(sd));
+            fp_flags_map(j);
+        }
+    } else {   /* FTOUI, FTOUIZ, FTOSI, FTOSIZ: out of range (and NaN) goes slow */
+        sse_m(x, dbl, (ext & 1) ? 0x2C : 0x2D, 1, RAX, mm);   /* cvt(t)s2si rax */
+        if (ext & 2) {
+            em_rr(x, 1, 0, 0x63, 1, RCX, RAX);           /* movsxd rcx, eax */
+            em_rr(x, 1, 0, 0x39, 1, RAX, RCX);           /* cmp rcx, rax */
+            slow_from(j, s, CC_NZ);
+        } else {
+            mov_rr64(x, RCX, RAX);
+            shift64_ri(x, SH_SHR, RCX, 32);
+            slow_from(j, s, CC_NZ);
+        }
+        fp_flags_read(j, s, 0);
+        st32(x, RAX, RBX, VS(sd));
+        fp_flags_map(j);
+    }
+    return vfp_end(j, s, skip);
+}
+
+/* data processing: FMAC FNMAC FMSC FNMSC FMUL FNMUL FADD FSUB FDIV, FCPY FABS FNEG FSQRT */
+static int arm_vfp_cdp(J *j, u32 op) {
+    X *x = &j->x;
+    int dbl = (op >> 8) & 1;
+    u32 opc = ((op >> 20) & 8) | ((op >> 19) & 4) | ((op >> 19) & 2) | ((op >> 6) & 1);
+    u32 Fd = (op >> 12) & 15, Fn = (op >> 16) & 15, Fm = op & 15;
+    u32 D = (op >> 22) & 1, N = (op >> 7) & 1, M = (op >> 5) & 1;
+    u32 ext = Fn << 1 | N;
+    if (opc == 0xF && ext > 3) return vfp_scalar(j, op, ext, dbl);
+    if (opc > 8 && opc != 0xF) return 0;
+    if (dbl && (D || M || (opc != 0xF && N))) return 0;
+    int d = dbl ? (int)Fd : (int)(Fd << 1 | D);
+    int n = dbl ? (int)Fn : (int)(Fn << 1 | N);
+    int m = dbl ? (int)Fm : (int)(Fm << 1 | M);
+    s32 dd = vreg(dbl, d), nn = vreg(dbl, n), mm = vreg(dbl, m);
+    u8 *skip = cond_skip(j, op >> 28);
+    slow *s = new_slow(j, op, 0);
+    s->fpclear = 1;
+    vfp_guard(j, op, d >= (dbl ? 4 : 8));
+
+    if (opc == 0xF) {
+        if (ext == 3) {   /* FSQRT */
+            sse_m(x, dbl, 0x51, 0, 0, mm);
+            fp_flags_read(j, s, 1);
+            movx_rx(x, dbl, RAX, 0);
+            fp_check(j, s, dbl, 0);
+            stv(x, dbl, RAX, dd);
+            fp_flags_map(j);
+        } else {          /* FCPY, FABS, FNEG: bits only */
+            ldv(x, dbl, RAX, mm);
+            if (ext == 1) {
+                if (dbl) {
+                    em_rr(x, 1, 0, 0x0FBA, 2, 6, RAX);   /* btr rax, 63 */
+                    b1(x, 63);
+                } else {
+                    alu_ri(x, ALU_AND, RAX, 0x7FFFFFFFu);
+                }
+            } else if (ext == 2) {
+                sign_flip(x, dbl, RAX);
+            }
+            stv(x, dbl, RAX, dd);
+        }
+        return vfp_end(j, s, skip);
+    }
+
+    static const u8 arith[9] = {0x59, 0x59, 0x59, 0x59, 0x59, 0x59, 0x58, 0x5C, 0x5E};
+    sse_m(x, dbl, 0x10, 0, 0, nn);            /* movs xmm0, [n] */
+    sse_m(x, dbl, arith[opc], 0, 0, mm);      /* op xmm0, [m] */
+    if (opc <= 3) {   /* multiply-accumulate: the product is checked like any result */
+        movx_rx(x, dbl, RAX, 0);
+        fp_check(j, s, dbl, 1);
+        if (opc & 1) {
+            sign_flip(x, dbl, RAX);
+            movx_xr(x, dbl, 0, RAX);
+        }
+        if (opc & 2) {
+            ldv(x, dbl, RAX, dd);
+            sign_flip(x, dbl, RAX);
+            movx_xr(x, dbl, 1, RAX);
+        } else {
+            sse_m(x, dbl, 0x10, 0, 1, dd);    /* movs xmm1, [d] */
+        }
+        sse_r(x, dbl, 0x58, 0, 1, 0);         /* adds xmm1, xmm0 */
+        fp_flags_read(j, s, 1);
+        movx_rx(x, dbl, RAX, 1);
+    } else {
+        fp_flags_read(j, s, 1);
+        movx_rx(x, dbl, RAX, 0);
+    }
+    fp_check(j, s, dbl, 1);
+    if (opc == 5) sign_flip(x, dbl, RAX);     /* FNMUL */
+    stv(x, dbl, RAX, dd);
+    fp_flags_map(j);
+    return vfp_end(j, s, skip);
+}
+
 /* ── what ends a block ── */
 
 static int arm_ends_block(u32 op) {
@@ -1586,8 +2004,13 @@ static int arm_native(J *j, u32 op) {
         return arm_bdt(j, op);
     case 5:
         return arm_branch(j, op);
+    case 6:
+        if (((op >> 8) & 14) != 10) return 0;
+        return ((op >> 21) & 15) == 2 ? arm_vfp_two_reg(j, op) : arm_vfp_ldst(j, op);
     case 7:
-        if (!((op >> 24) & 1) && (op & 0x10) && ((op >> 8) & 15) == 15) return arm_cp15(j, op);
+        if ((op >> 24) & 1) return 0;
+        if ((op & 0x10) && ((op >> 8) & 15) == 15) return arm_cp15(j, op);
+        if (((op >> 8) & 14) == 10) return (op & 0x10) ? arm_vfp_xfer(j, op) : arm_vfp_cdp(j, op);
         return 0;
     default:
         return 0;
