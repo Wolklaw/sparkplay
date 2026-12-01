@@ -64,6 +64,10 @@ int pica_init(n3ds *s) {
 }
 
 void pica_free(n3ds *s) {
+    if (s->pica) {
+        workers_free(s->pica->workers);
+        free(s->pica->batch);
+    }
     free(s->pica);
     s->pica = NULL;
 }
@@ -208,7 +212,7 @@ static int load_vertex(n3ds *s, u32 idx, float attrs[16][4]) {
 }
 
 #define CACHE 256
-static void draw(n3ds *s, int indexed) {
+static void draw_vertices(n3ds *s, int indexed) {
     n3ds_pica *p = s->pica;
     const u32 *r = p->regs;
     u32 count = r[R_NUM_VERTS], first = r[R_VERT_OFFSET];
@@ -250,7 +254,17 @@ static void draw(n3ds *s, int indexed) {
         if (indexed) cache[slot] = v, tag[slot] = idx, valid[slot] = 1;
         pica_vertex_out(s, &v);
     }
+}
+
+/* The registers can't change during a draw call, so its triangles are collected and
+ * rasterized together at the end, split across threads */
+static void draw(n3ds *s, int indexed) {
+    n3ds_pica *p = s->pica;
+    p->batching = 1;
+    draw_vertices(s, indexed);
+    p->batching = 0;
     reset_primitive(p);
+    pica_flush(s);
 }
 
 /* FIXEDATTRIB_DATA: a default attribute value, or with index 15 the next attribute of an

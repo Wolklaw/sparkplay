@@ -50,6 +50,10 @@ $(OBJDIR)/%.o: core/%.c $(wildcard core/*.h core/gb/*.h core/gba/*.h)
 # ARM rounds a multiply-accumulate twice, so no fused multiply-add either.
 N3DS_SRC = $(wildcard core/n3ds/*.c)
 N3DS_CFLAGS = $(CFLAGS) -frounding-math -ffp-contract=off
+# The rasterizer's helper threads: pthreads here, Windows threads under MinGW
+ifneq ($(TARGET),windows)
+N3DS_CFLAGS += -pthread
+endif
 
 # Test build of the CPU for tests/n3ds/diff_cpu.py and vfp_vec.py
 n3ds-shim: build/n3ds_cpu_shim.so

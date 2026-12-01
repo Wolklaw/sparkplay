@@ -11,6 +11,7 @@
  * Row 0 of a buffer or texture is the bottom (window y = 0, texture v = 0). */
 #include "pica.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define GUARD 4.0f          /* clip x and y at 4x the viewport */
@@ -567,16 +568,63 @@ static void to_window(n3ds_pica *p, const pica_vertex *v, wv *o) {
     for (int k = 0; k < PV_COUNT; k++) o->a[k] = v->v[k] * rw;
 }
 
-static void raster(n3ds *s, const target *t, const wv *v0, const wv *v1, const wv *v2) {
+/* What every triangle of one draw call shares, read from the registers once */
+typedef struct {
+    n3ds *s;
+    target t;
+    texunit tex[3];
+    int have[3];
+    u32 texcfg, cull, scm;
+    int sx0, sy0, sx1, sy1;
+    comb_cfg comb;
+    int wbuf;
+    float dscale, doff;
+} rstate;
+
+static int rstate_setup(n3ds *s, rstate *rs) {
     n3ds_pica *p = s->pica;
     const u32 *r = p->regs;
+    rs->s = s;
+    if (!get_target(s, &rs->t)) return 0;
+    rs->texcfg = r[0x080];
+    for (int u = 0; u < 3; u++) rs->have[u] = rs->texcfg >> u & 1 ? get_texture(s, u, &rs->tex[u], 0) : 0;
+    rs->cull = r[0x040] & 3;
+    rs->scm = r[0x065] & 3;
+    rs->sx0 = (int)(r[0x066] & 0x3FF), rs->sy0 = (int)(r[0x066] >> 16 & 0x3FF);
+    rs->sx1 = (int)(r[0x067] & 0x3FF), rs->sy1 = (int)(r[0x067] >> 16 & 0x3FF);
+    combiner_setup(p, &rs->comb);
+    rs->wbuf = !(r[0x06D] & 1);
+    rs->dscale = pica_f24(r[0x04D]), rs->doff = pica_f24(r[0x04E]);
+    return 1;
+}
+
+/* A texture that is also the target can't be split across threads: rows read by one
+ * thread may be written by another */
+static int reads_target(const rstate *rs) {
+    const target *t = &rs->t;
+    for (int u = 0; u < 3; u++) {
+        if (!rs->have[u]) continue;
+        const texunit *x = &rs->tex[u];
+        const u8 *a = x->data, *b = x->data + x->w * x->h * texel_bits[x->fmt] / 8;
+        if (t->color && a < t->color + t->w * t->h * t->cbpp && t->color < b) return 1;
+        if (t->depth && a < t->depth + t->w * t->h * t->dbpp && t->depth < b) return 1;
+    }
+    return 0;
+}
+
+/* Draws the rows of one triangle that belong to this band: tile rows (8 pixels) are dealt
+ * out to the bands in turn, so each pixel is only ever touched by one thread, in the
+ * order the triangles came. */
+static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, int band, int nbands) {
+    n3ds_pica *p = rs->s->pica;
+    const target *t = &rs->t;
     /* 4 bits of sub-pixel precision */
     s64 x0 = (s64)lrintf(v0->x * 16), y0 = (s64)lrintf(v0->y * 16);
     s64 x1 = (s64)lrintf(v1->x * 16), y1 = (s64)lrintf(v1->y * 16);
     s64 x2 = (s64)lrintf(v2->x * 16), y2 = (s64)lrintf(v2->y * 16);
     s64 area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
     if (!area) return;
-    u32 cull = r[0x040] & 3;
+    u32 cull = rs->cull;
     if ((cull == 1 && area > 0) || (cull == 2 && area < 0)) return;
     if (area < 0) {   /* make the winding positive */
         const wv *tv = v1; v1 = v2; v2 = tv;
@@ -593,9 +641,8 @@ static void raster(n3ds *s, const target *t, const wv *v0, const wv *v1, const w
     int bx0 = (int)(minx >> 4), bx1 = (int)((maxx + 15) >> 4), by0 = (int)(miny >> 4), by1 = (int)((maxy + 15) >> 4);
     bx0 = clampi(bx0, 0, (int)t->w - 1), bx1 = clampi(bx1, 0, (int)t->w - 1);
     by0 = clampi(by0, 0, (int)t->h - 1), by1 = clampi(by1, 0, (int)t->h - 1);
-    u32 scm = r[0x065] & 3;
-    int sx0 = (int)(r[0x066] & 0x3FF), sy0 = (int)(r[0x066] >> 16 & 0x3FF);
-    int sx1 = (int)(r[0x067] & 0x3FF), sy1 = (int)(r[0x067] >> 16 & 0x3FF);
+    u32 scm = rs->scm;
+    int sx0 = rs->sx0, sy0 = rs->sy0, sx1 = rs->sx1, sy1 = rs->sy1;
     if (scm == 3) {
         if (bx0 < sx0) bx0 = sx0;
         if (by0 < sy0) by0 = sy0;
@@ -608,18 +655,18 @@ static void raster(n3ds *s, const target *t, const wv *v0, const wv *v1, const w
     s64 bias1 = ((y0 - y2) > 0 || ((y0 - y2) == 0 && (x0 - x2) < 0)) ? 0 : -1;
     s64 bias2 = ((y1 - y0) > 0 || ((y1 - y0) == 0 && (x1 - x0) < 0)) ? 0 : -1;
 
-    u32 texcfg = r[0x080];
-    texunit tex[3];
-    int have[3] = {0, 0, 0};
-    for (int u = 0; u < 3; u++)
-        if (texcfg >> u & 1) have[u] = get_texture(s, u, &tex[u], 0);
-    comb_cfg comb;
-    combiner_setup(p, &comb);
-    int wbuf = !(r[0x06D] & 1);
-    float dscale = pica_f24(r[0x04D]), doff = pica_f24(r[0x04E]);
+    const texunit *tex = rs->tex;
+    const int *have = rs->have;
+    u32 texcfg = rs->texcfg;
+    int wbuf = rs->wbuf;
+    float dscale = rs->dscale, doff = rs->doff;
     float inv_area = 1.0f / (float)area;
 
     for (int py = by0; py <= by1; py++) {
+        if (nbands > 1 && (py >> 3) % nbands != band) {
+            py |= 7;   /* skip the rest of this tile row */
+            continue;
+        }
         s64 cy = (s64)py * 16 + 8;
         for (int px = bx0; px <= bx1; px++) {
             s64 cx = (s64)px * 16 + 8;
@@ -660,16 +707,15 @@ static void raster(n3ds *s, const target *t, const wv *v0, const wv *v1, const w
                 sample(&tex[u], tu, tv, src.tex[u]);
             }
             u8 col[4];
-            combiners(&comb, &src, col);
+            combiners(&rs->comb, &src, col);
             fragment(p, t, (u32)px, (u32)py, depth, col);
         }
     }
 }
 
-void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c) {
-    n3ds_pica *p = s->pica;
-    target t;
-    if (!get_target(s, &t)) return;
+/* Clips a triangle and turns it into window-space triangles; returns how many */
+static int prepare(n3ds_pica *p, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c,
+                   wv w[MAX_POLY]) {
     pica_vertex poly[MAX_POLY] = {*a, *b, *c};
     int n = 3;
     int inside = 1;
@@ -677,8 +723,73 @@ void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pi
         for (int i = 0; i < 3; i++)
             if (plane_dist(&poly[i], plane) < 0) inside = 0;
     if (!inside) n = clip(poly, n);
-    if (n < 3) return;
-    wv w[MAX_POLY];
+    if (n < 3) return 0;
     for (int i = 0; i < n; i++) to_window(p, &poly[i], &w[i]);
-    for (int i = 1; i + 1 < n; i++) raster(s, &t, &w[0], &w[i], &w[i + 1]);
+    return n - 2;
+}
+
+void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c) {
+    n3ds_pica *p = s->pica;
+    wv w[MAX_POLY];
+    int n = prepare(p, a, b, c, w);
+    if (!n) return;
+    if (!p->batching) {   /* immediate mode: draw now */
+        rstate rs;
+        if (!rstate_setup(s, &rs)) return;
+        for (int i = 1; i <= n; i++) raster(&rs, &w[0], &w[i], &w[i + 1], 0, 1);
+        return;
+    }
+    if (p->nbatch + (u32)n > p->capbatch) {
+        u32 cap = p->capbatch ? p->capbatch * 2 : 1024;
+        while (cap < p->nbatch + (u32)n) cap *= 2;
+        wv *nb = realloc(p->batch, (size_t)cap * 3 * sizeof(wv));
+        if (!nb) return;
+        p->batch = nb, p->capbatch = cap;
+    }
+    wv *q = (wv *)p->batch + (size_t)p->nbatch * 3;
+    for (int i = 1; i <= n; i++, q += 3) {
+        q[0] = w[0], q[1] = w[i], q[2] = w[i + 1];
+        float wx = fmaxf(fmaxf(q[0].x, q[1].x), q[2].x) - fminf(fminf(q[0].x, q[1].x), q[2].x);
+        float wy = fmaxf(fmaxf(q[0].y, q[1].y), q[2].y) - fminf(fminf(q[0].y, q[1].y), q[2].y);
+        p->batch_px += wx * wy;
+    }
+    p->nbatch += (u32)n;
+}
+
+typedef struct {
+    const rstate *rs;
+    const wv *tris;
+    u32 n;
+} flush_job;
+
+static void flush_part(void *ctx, int part, int parts) {
+    const flush_job *j = ctx;
+    for (u32 i = 0; i < j->n; i++) raster(j->rs, &j->tris[i * 3], &j->tris[i * 3 + 1], &j->tris[i * 3 + 2], part, parts);
+}
+
+/* Below this many bounding-box pixels per draw call, waking the helpers costs more than it saves */
+#define THREAD_MIN_PX 4096.0f
+
+void pica_flush(n3ds *s) {
+    n3ds_pica *p = s->pica;
+    u32 n = p->nbatch;
+    float px = p->batch_px;
+    p->nbatch = 0, p->batch_px = 0;
+    if (!n) return;
+    rstate rs;
+    if (!rstate_setup(s, &rs)) return;
+    flush_job j = {&rs, p->batch, n};
+    if (px >= THREAD_MIN_PX && !reads_target(&rs)) {
+        if (!p->workers && !p->workers_tried) {
+            p->workers_tried = 1;
+            int cpus = workers_cpus();
+            if (cpus > PICA_MAX_THREADS) cpus = PICA_MAX_THREADS;
+            p->workers = workers_new(cpus - 1);
+        }
+        if (p->workers) {
+            workers_run(p->workers, flush_part, &j);
+            return;
+        }
+    }
+    flush_part(&j, 0, 1);
 }

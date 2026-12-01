@@ -9,8 +9,10 @@
 #define N3DS_PICA_H
 
 #include "n3ds.h"
+#include "workers.h"
 
 #define PICA_REGS 0x300
+#define PICA_MAX_THREADS 16   /* the rasterizer splits a draw call across at most this many */
 
 /* One shader unit's memory: the vertex shader and the geometry shader each have one */
 typedef struct {
@@ -64,6 +66,14 @@ typedef struct n3ds_pica {
     u32 fog_lut[128];
     u32 proc_lut[8][256];
 
+    /* a draw call's triangles, in window space, waiting to be rasterized together */
+    void *batch;
+    u32 nbatch, capbatch;
+    float batch_px;               /* their bounding boxes, in pixels */
+    int batching;
+    n3ds_workers *workers;        /* rasterizer helper threads, started on first need */
+    int workers_tried;
+
     u64 draws, triangles;         /* counters for the test tools */
 } n3ds_pica;
 
@@ -76,6 +86,7 @@ void pica_run_vs(n3ds_pica *p, float in[16][4], float out[16][4]);
 
 /* pica_raster.c */
 void pica_triangle(n3ds *s, const pica_vertex *a, const pica_vertex *b, const pica_vertex *c);
+void pica_flush(n3ds *s);   /* rasterizes the batch */
 
 /* pica_xfer.c: colour formats shared with display transfers */
 void pica_decode_color(u32 fmt, const u8 *p, u8 rgba[4]);

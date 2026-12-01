@@ -20,6 +20,13 @@ jobs:
           make ARCH=x86-64-v2
           make TARGET=windows ARCH=x86-64-v2 CC=x86_64-w64-mingw32-gcc
 
+      - name: Compile the 3DS core for Windows (not in the library yet)
+        run: |
+          for f in core/n3ds/*.c; do
+            x86_64-w64-mingw32-gcc -O2 -std=gnu11 -Icore -Wall -Wextra -Wno-unused-parameter \
+              -frounding-math -ffp-contract=off -c "$f" -o "/tmp/n3ds-$(basename "$f" .c).o" || exit 1
+          done
+
       - name: Run the checks
         run: |
           sh tests/gb/run_all.sh
