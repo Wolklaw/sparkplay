@@ -1,23 +1,47 @@
+# Linux:   make                 build/libsparkcore.so, build/libsparkretro.so
+# Windows: make (MSYS2 MinGW)   build/sparkcore.dll, build/sparkretro.dll
+#   or cross-compile from Linux: make TARGET=windows CC=x86_64-w64-mingw32-gcc
 CC ?= gcc
-CFLAGS ?= -O2 -march=x86-64-v3 -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter
-CFLAGS += -std=gnu11 -fPIC -Icore
+ifeq ($(OS),Windows_NT)
+TARGET ?= windows
+else
+TARGET ?= linux
+endif
+
+# Your own build is tuned for CPUs from 2013 on (AVX2); releases use ARCH=x86-64-v2 to run on older ones
+ARCH ?= x86-64-v3
+CFLAGS ?= -O2 -march=$(ARCH) -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter
+CFLAGS += -std=gnu11 -Icore
+
+ifeq ($(TARGET),windows)
+LIB = build/sparkcore.dll
+RETRO = build/sparkretro.dll
+OBJDIR = build/obj-windows
+# No MinGW runtime DLLs to ship next to them
+LDFLAGS += -static-libgcc
+LIBDL =
+else
+CFLAGS += -fPIC
 LIB = build/libsparkcore.so
 RETRO = build/libsparkretro.so
+OBJDIR = build/obj
+LIBDL = -ldl
+endif
 
 SRC = core/dispatch.c $(wildcard core/gb/*.c) $(wildcard core/gba/*.c)
-OBJ = $(patsubst core/%.c,build/obj/%.o,$(SRC))
+OBJ = $(patsubst core/%.c,$(OBJDIR)/%.o,$(SRC))
 
 all: $(LIB) $(RETRO)
 
 $(LIB): $(OBJ)
-	$(CC) -shared -o $@ $^ -lm
+	$(CC) -shared $(LDFLAGS) -o $@ $^ -lm
 
 # The 3DS host: one file, no SDL or GL headers needed (see core/retro/host.c).
 $(RETRO): core/retro/host.c core/retro/libretro.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -fvisibility=hidden -Icore/retro -shared -o $@ $< -ldl
+	$(CC) $(CFLAGS) -fvisibility=hidden -Icore/retro -shared $(LDFLAGS) -o $@ $< $(LIBDL)
 
-build/obj/%.o: core/%.c $(wildcard core/*.h core/gb/*.h core/gba/*.h)
+$(OBJDIR)/%.o: core/%.c $(wildcard core/*.h core/gb/*.h core/gba/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 

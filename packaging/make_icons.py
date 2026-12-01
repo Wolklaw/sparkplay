@@ -2,7 +2,7 @@
 magenta and cyan channels slipping out of register behind the mint mark. Same 32-unit grid as
 Mark in frontend/sparkplay/library.py.
 
-Writes packaging/icons/spark-play.svg and spark-play-<size>.png.  Needs Pillow (the app doesn't).
+Writes packaging/icons/spark-play.svg, spark-play-<size>.png and spark-play.ico (Windows).  Needs Pillow (the app doesn't).
 """
 
 import os
@@ -72,7 +72,10 @@ def main():
         f.write(svg())
     for size in SIZES:
         png(size).save(os.path.join(OUT, f"spark-play-{size}.png"))
-    print(f"wrote icons/spark-play.svg and {len(SIZES)} PNGs")
+    big = png(256)
+    big.save(os.path.join(OUT, "spark-play.ico"), sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)],
+             append_images=[png(s) for s in (16, 24, 32, 48, 64, 128)])
+    print(f"wrote icons/spark-play.svg, spark-play.ico and {len(SIZES)} PNGs")
 
 
 if __name__ == "__main__":

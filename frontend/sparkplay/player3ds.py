@@ -78,7 +78,7 @@ class Game:
         S = sdl.lib()
         engine = retro.engine_library()
         if not engine:
-            raise FileNotFoundError("the 3DS engine isn't built yet (see README, 3DS)")
+            raise FileNotFoundError("the 3DS engine isn't installed (run the installer again)")
         self.rom_path, self.slot, self.settings = rom_path, slot, settings
         self.name = paths.stem(rom_path)
         S.SDL_SetAppMetadata(b"Spark Play", VERSION.encode(), b"dev.wolklaw.SparkPlay")
@@ -421,8 +421,7 @@ def main(rom: str, slot: int) -> int:
 
     def stop(_sig, _frame):
         game.running = False
-    for sig in (signal.SIGINT, signal.SIGTERM) + ((signal.SIGHUP,) if hasattr(signal, "SIGHUP")
-                                                  else ()):
+    for sig in paths.stop_signals():
         signal.signal(sig, stop)
     try:
         game.run()

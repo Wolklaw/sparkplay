@@ -1,0 +1,141 @@
+name: Release
+
+# Every push to main that raises VERSION in frontend/sparkplay/__init__.py publishes a release:
+# the Windows installer and the Linux download (the source with the cores already built, for
+# install.sh).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      released: ${{ steps.v.outputs.released }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' frontend/sparkplay/__init__.py)
+          if gh release view "v$version" --json tagName >/dev/null 2>&1; then released=true; else released=false; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "released=$released" >> "$GITHUB_OUTPUT"
+          echo "Version $version, already released: $released"
+
+  cores:
+    needs: version
+    if: needs.version.outputs.released == 'false'
+    # The oldest runner, so the Linux cores load on older glibc too
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the cores for Linux and Windows
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq gcc-mingw-w64-x86-64
+          make ARCH=x86-64-v2
+          make TARGET=windows ARCH=x86-64-v2 CC=x86_64-w64-mingw32-gcc
+          sh tests/gb/run_all.sh
+          sh tests/gba/run_all.sh
+      - name: Pack the Linux download
+        run: |
+          v=${{ needs.version.outputs.version }}
+          mkdir -p dist stage/SparkPlay-$v/build
+          git archive --format=tar --prefix="SparkPlay-$v/" -o dist/linux.tar HEAD
+          cp build/libsparkcore.so build/libsparkretro.so stage/SparkPlay-$v/build/
+          tar -rf dist/linux.tar -C stage "SparkPlay-$v/build"
+          gzip -9 -c dist/linux.tar > "dist/SparkPlay-$v-linux.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/SparkPlay-*-linux.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cores
+          path: |
+            build/sparkcore.dll
+            build/sparkretro.dll
+
+  windows:
+    needs: [version, cores]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-cores
+          path: build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --version=6.7.1 --no-progress -y
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { throw "Inno Setup did not install" }
+      - name: Build the app and the installer
+        shell: pwsh
+        run: ./build.ps1
+      - name: Check the built app
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP "spark-play-smoke"
+          New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          & "dist\Spark Play\spark-play-cli.exe" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "The self-test failed" }
+          $app = Start-Process -FilePath "dist\Spark Play\Spark Play.exe" -PassThru
+          Start-Sleep -Seconds 10
+          if ($app.HasExited) { throw "Spark Play quit on start, with exit code $($app.ExitCode)" }
+          Stop-Process -Id $app.Id -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/SparkPlay-Setup-*.exe
+
+  publish:
+    needs: [version, cores, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Get Azahar's source, which goes with its binaries in the installers
+        run: |
+          . packaging/downloads.env
+          f=azahar-unified-source-$AZAHAR_VERSION.tar.xz
+          curl -fL --retry 3 -o "dist/$f" "https://github.com/azahar-emu/azahar/releases/download/$AZAHAR_VERSION/$f"
+          echo "$AZAHAR_SOURCE_SHA256  dist/$f" | sha256sum -c -
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ needs.version.outputs.version }}
+          previous=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          if [ -n "$previous" ] && git rev-parse --verify --quiet "refs/tags/$previous" >/dev/null; then
+            range="$previous..HEAD"
+          else
+            range=HEAD
+          fi
+          {
+            echo "Windows: download SparkPlay-Setup-$v.exe and run it."
+            echo "Linux: unpack SparkPlay-$v-linux.tar.gz and run \`bash install.sh\` in it."
+            echo "The azahar-unified-source file is the source of the Azahar parts Spark Play ships (see THIRD-PARTY.md)."
+            echo
+            git log "$range" --no-merges --format="- %s"
+          } > notes.md
+          gh release create "v$v" dist/SparkPlay-Setup-$v.exe dist/SparkPlay-$v-linux.tar.gz dist/azahar-unified-source-*.tar.xz \
+            --title "Spark Play $v" --notes-file notes.md --target "$GITHUB_SHA"

@@ -1,5 +1,5 @@
-"""3DS games, run as a New Nintendo 3DS XL by the Azahar engine (built from source, see
-README) inside Spark Play's own window (player3ds.py).
+"""3DS games, run as a New Nintendo 3DS XL by the 3DS engine (Azahar's, see README) inside
+Spark Play's own window (player3ds.py).
 
 Each save slot is its own console: a folder with its own system memory, SD card, console ID and
 MAC address. Play Together still uses Azahar's own app, because that is where its local
@@ -8,6 +8,7 @@ wireless (trades, battles) is emulated."""
 
 import glob
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -27,7 +28,8 @@ DEFAULT_USERNAME = "AZAHAR"
 CFG_GLOB = os.path.join("nand", "data", "*", "sysdata", "00010017", "00000000", "config")
 USERNAME_BLOCK = 0x000A0000
 # Signals that mean Azahar crashed rather than being closed.
-CRASH_SIGNALS = {signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE}
+CRASH_SIGNALS = {getattr(signal, n) for n in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE")
+                 if hasattr(signal, n)}
 
 
 def is_3ds_path(path: str) -> bool:
@@ -64,16 +66,47 @@ def sniff(path: str) -> dict:
 
 
 def engine() -> Optional[str]:
-    """The Azahar binary: installed copy, then the build in third_party."""
+    """Azahar's own app (for Play Together): installed copy, then the build in third_party."""
     here = os.path.dirname(os.path.abspath(__file__))
+    exe = "azahar.exe" if paths.WINDOWS else "azahar"
     for cand in (os.environ.get("SPARK_PLAY_AZAHAR", ""),
-                 os.path.join(here, "azahar", "azahar"),
-                 os.path.join(here, "..", "..", "third_party", "azahar-dist", "azahar"),
+                 os.path.join(here, "azahar", exe),
+                 os.path.join(here, "..", "..", "third_party", "azahar-dist", exe),
                  os.path.join(here, "..", "..", "third_party", "azahar-build", "bin", "Release",
-                              "azahar")):
-        if cand and os.access(cand, os.X_OK):
+                              exe)):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return os.path.abspath(cand)
     return None
+
+
+def windows_app(slot: int, exe: str) -> str:
+    """On Windows, Azahar's app only takes its system memory from a user folder next to its
+    .exe (it never looks in the folder it runs in). So each console gets its own copy of the
+    app, made of hard links (no extra disk space), with user pointing at the console's
+    Azahar folder through a junction. Returns the copy's azahar.exe."""
+    src = os.path.dirname(exe)
+    dst = os.path.join(console_dir(slot), "app")
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        dirs[:] = [d for d in dirs if not (rel == "." and d.lower() == "user")]
+        os.makedirs(os.path.join(dst, rel), exist_ok=True)
+        for name in files:
+            a, b = os.path.join(root, name), os.path.join(dst, rel, name)
+            try:
+                if os.path.exists(b):
+                    if os.path.samefile(a, b):
+                        continue
+                    os.unlink(b)
+                os.link(a, b)
+            except OSError:
+                shutil.copy2(a, b)   # another drive: hard links can't cross drives
+    user = os.path.join(dst, "user")
+    if not os.path.exists(user):
+        target = os.path.join(console_dir(slot), "Azahar")
+        # A junction needs no admin rights or developer mode, unlike a symbolic link.
+        subprocess.run(["cmd", "/c", "mklink", "/J", user, target], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return os.path.join(dst, os.path.basename(exe))
 
 
 def console_dir(slot: int) -> str:
@@ -400,22 +433,27 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
     procs: List[subprocess.Popen] = []
     room = None
     env = dict(os.environ)
-    env.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
+    if not paths.WINDOWS:
+        env.setdefault("QT_QPA_PLATFORM", "wayland;xcb")
     if together:
         if _port_free(ROOM_PORT):
             first = sniff(roms[0])
             os.makedirs(CONSOLES, exist_ok=True)
             # The room reads commands from stdin and spins on a closed one, so it gets a pipe
             # that stays open; "q" closes it.
-            room = subprocess.Popen([exe, "--room", "--room-name", "Spark Play",
-                                     "--port", str(ROOM_PORT), "--max_members", "4",
-                                     "--preferred-app", paths.stem(roms[0]),
-                                     "--preferred-app-id", f"{first.get('title_id') or 1:016x}",
-                                     "--log-file", os.path.join(CONSOLES, "room.log"),
-                                     "--ban-list-file", os.path.join(CONSOLES, "room-bans.xml")],
-                                    cwd=CONSOLES, stdin=subprocess.PIPE,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    start_new_session=True)
+            # Windows: azahar.exe is a windowed program, the room needs the console one next
+            # to it
+            room_exe = os.path.join(os.path.dirname(exe), "azahar-room.exe")
+            room_cmd = [room_exe] if paths.WINDOWS and os.path.isfile(room_exe) else \
+                [exe, "--room"]
+            room = subprocess.Popen(
+                room_cmd + ["--room-name", "Spark Play", "--port", str(ROOM_PORT),
+                            "--max_members", "4", "--preferred-app", paths.stem(roms[0]),
+                            "--preferred-app-id", f"{first.get('title_id') or 1:016x}",
+                            "--log-file", os.path.join(CONSOLES, "room.log"),
+                            "--ban-list-file", os.path.join(CONSOLES, "room-bans.xml")],
+                cwd=CONSOLES, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
             time.sleep(0.5)
             if room.poll() is not None:
                 print("spark-play: the local room didn't start", file=sys.stderr)
@@ -427,20 +465,21 @@ def main(roms: List[str], slots: List[int], together: bool) -> int:
             if p.poll() is None:
                 p.terminate()
 
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in paths.stop_signals():
         signal.signal(sig, stop)
     pad = gamepad_connected()
     nintendo = bool(paths.load_settings().get("nintendo_buttons", True))
     for rom, slot in zip(roms, slots):
         cwd = prepare_console(slot, room=together, pad=pad, nintendo=nintendo)
-        procs.append(subprocess.Popen([exe, os.path.abspath(rom)], cwd=cwd, env=env,
+        app = windows_app(slot, exe) if paths.WINDOWS else exe
+        procs.append(subprocess.Popen([app, os.path.abspath(rom)], cwd=cwd, env=env,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL))
     code = 0
     crashed = False
     for p, slot in zip(procs, slots):
         rc = p.wait()
-        if -rc in CRASH_SIGNALS:
+        if rc < 0 and -rc in CRASH_SIGNALS:
             # Killed by a crash, not closed: say so, or the library reports nothing at all.
             print(f"spark-play: Azahar crashed ({signal.Signals(-rc).name}); its log is in "
                   f"{os.path.join(user_dir(slot), 'log')}", file=sys.stderr)

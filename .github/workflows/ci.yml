@@ -1,0 +1,32 @@
+name: CI
+
+# Builds the cores for Linux and Windows and runs the checks that need no ROMs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Windows cross compiler
+        run: sudo apt-get update -q && sudo apt-get install -yq gcc-mingw-w64-x86-64
+
+      - name: Build the cores
+        run: |
+          make ARCH=x86-64-v2
+          make TARGET=windows ARCH=x86-64-v2 CC=x86_64-w64-mingw32-gcc
+
+      - name: Run the checks
+        run: |
+          sh tests/gb/run_all.sh
+          sh tests/gba/run_all.sh
+
+      - name: Check the Python side
+        run: |
+          python3 -m compileall -q frontend
+          PYTHONPATH=frontend python3 -c "from sparkplay import core; core.lib(); print('core loads')"
+          bash -n install.sh

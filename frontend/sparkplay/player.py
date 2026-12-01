@@ -519,7 +519,7 @@ def main(roms: List[str], slots: List[int], link: bool) -> int:
     # Ctrl+C, logout or kill: leave the loop normally so every save is written
     def stop(_sig, _frame):
         session.running = False
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in paths.stop_signals():
         signal.signal(sig, stop)
     session.run()
     return 0

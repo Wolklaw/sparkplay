@@ -8,10 +8,30 @@ import sys
 from . import core
 
 
+def libraries() -> bool:
+    """SDL, the 3DS host and the 3DS engine: found and loadable (nothing is started)."""
+    from . import retro, sdl
+    ok = True
+    try:
+        sdl.lib()
+        print(f"sdl:  {sdl.path()}")
+    except OSError as e:
+        print(f"FAIL sdl: {e}")
+        ok = False
+    try:
+        retro.Host()
+        print(f"3ds host: {retro.host_library()}")
+    except (OSError, AttributeError) as e:
+        print(f"FAIL 3ds host: {e}")
+        ok = False
+    print(f"3ds engine: {retro.engine_library() or 'not installed'}")
+    return ok
+
+
 def main(args) -> int:
     lib = core.lib()
     print(f"core: {core.paths.core_library()}")
-    ok = True
+    ok = libraries()
     for path in args:
         try:
             c = core.Core(core.read_rom(path))

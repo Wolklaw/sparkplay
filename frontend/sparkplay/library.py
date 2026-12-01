@@ -421,9 +421,9 @@ class Library:
         if g.info.get("encrypted"):
             problem = "This dump is encrypted. Only decrypted dumps run."
         elif not (retro.engine_library() and retro.host_library()):
-            problem = "The 3DS engine isn't built yet. See 3DS in the README."
+            problem = "The 3DS engine isn't installed. Run the installer again."
         if not problem and not n3ds.engine():
-            together = "Play together needs Azahar's app, which isn't built."
+            together = "Play together for 3DS isn't installed in this copy."
         self.play_btn.set_enabled(problem is None)
         self.link_btn.set_enabled(problem is None and together is None)
         self.play_hint.config(text=problem or together or "For a second window, pick another "
@@ -435,13 +435,10 @@ class Library:
 
     # ── actions ──
     def _launch(self, args: List[str], games: List[Game]):
-        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        env = dict(os.environ)
-        env["PYTHONPATH"] = pkg_parent + os.pathsep + env.get("PYTHONPATH", "")
         try:
-            proc = subprocess.Popen([sys.executable, "-m", "sparkplay", "play"] + args,
-                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                    start_new_session=True)
+            proc = subprocess.Popen(paths.self_command() + ["play"] + args,
+                                    env=paths.self_env(), stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, start_new_session=True)
         except OSError as e:
             self.set_status(f"Couldn't start: {e.strerror}", bad=True)
             self.panel.set_slip(True)

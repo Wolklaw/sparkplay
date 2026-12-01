@@ -25,15 +25,17 @@ for r in "$b/cpu_instrs/cpu_instrs.gb" "$b/instr_timing/instr_timing.gb" "$b/mem
     [ -f "$r" ] && check "$r" PASS "$out/run" "$r" 8000 --quiet
 done
 for r in "$b"/dmg_sound/rom_singles/*.gb; do
+    [ -f "$r" ] || continue
     case $r in *09-*|*10-*|*12-*) continue;; esac   # DMG wave RAM quirks: not emulated
     check "$r" PASS "$out/run" "$r" 3000 --dmg --quiet
 done
-for r in "$b"/cgb_sound/rom_singles/*.gb; do check "$r" PASS "$out/run" "$r" 3000 --quiet; done
+for r in "$b"/cgb_sound/rom_singles/*.gb; do [ -f "$r" ] && check "$r" PASS "$out/run" "$r" 3000 --quiet; done
 [ -f "$roms/dmg-acid2.gb" ] && check dmg-acid2 "hash 02b38404e4c2e397" sh -c "'$out/run' '$roms/dmg-acid2.gb' 120 --dmg --hash | head -1"
 [ -f "$roms/cgb-acid2.gbc" ] && check cgb-acid2 "hash 840d22f742f859a0" sh -c "'$out/run' '$roms/cgb-acid2.gbc' 120 --hash | head -1"
 m=$(ls -d "$roms"/mts-*/ 2>/dev/null | head -1)
 if [ -n "$m" ]; then
     for r in "$m"acceptance/*.gb "$m"acceptance/*/*.gb "$m"emulator-only/*/*.gb; do
+        [ -f "$r" ] || continue
         case $r in *-dmg0.gb|*-mgb.gb|*-S.gb|*-sgb*.gb|*boot_sclk_align*|*multicart*) continue;; esac
         case $r in *intr_2_mode0*|*intr_2_mode3*|*intr_2_oam_ok*|*lcdon_*|*stat_lyc_onoff*|*rapid_toggle*) continue;; esac
         check "$r" PASS "$out/run" "$r" 600 --dmg --quiet

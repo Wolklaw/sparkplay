@@ -9,10 +9,18 @@ from typing import Any, Dict, List
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~")
-DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
-                    "spark-play")
-CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
-                          "spark-play")
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    # %APPDATA%\Spark Play holds saves, states and settings alike
+    DATA = CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.join(HOME, "AppData",
+                                                                            "Roaming"),
+                                     "Spark Play")
+else:
+    DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
+                        "spark-play")
+    CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                              "spark-play")
+CORE_NAME = "sparkcore.dll" if WINDOWS else "libsparkcore.so"
 CONFIG = os.path.join(CONFIG_DIR, "settings.json")
 SAVES = os.path.join(DATA, "saves")
 STATES = os.path.join(DATA, "states")
@@ -32,11 +40,18 @@ DEFAULTS: Dict[str, Any] = {
 
 def core_library() -> str:
     for cand in (os.environ.get("SPARK_PLAY_CORE", ""),
-                 os.path.join(HERE, "libsparkcore.so"),
-                 os.path.join(HERE, "..", "..", "build", "libsparkcore.so")):
+                 os.path.join(HERE, CORE_NAME),
+                 os.path.join(HERE, "..", "..", "build", CORE_NAME)):
         if cand and os.path.exists(cand):
             return os.path.abspath(cand)
-    raise FileNotFoundError("libsparkcore.so not found; run make in the Spark Play folder")
+    raise FileNotFoundError(f"{CORE_NAME} not found; run make in the Spark Play folder")
+
+
+def stop_signals() -> tuple:
+    """The signals that mean "close now": Ctrl+C, kill, and logout where there is one."""
+    import signal
+    return tuple(getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK")
+                 if hasattr(signal, n))
 
 
 def self_command() -> List[str]:
