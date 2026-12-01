@@ -3,13 +3,19 @@ screen, toasts, screenshots and fullscreen as GB and GBA games, plus the two scr
 screen, the Circle Pad and the C-stick.
 
 The core hands over both screens as plain pixels each frame; they are drawn with SDL's renderer
-like the GB and GBA screens."""
+like the GB and GBA screens.
+
+The console runs on a thread of its own, which also feeds the sound and watches the save, so
+dragging or resizing the window, or a slow redraw, never holds up the game or its sound. The window
+thread handles events and drawing; whatever it does to the console (save states, reset) waits for
+the console's lock."""
 
 import ctypes as C
 import math
 import os
 import signal
 import sys
+import threading
 import time
 from typing import List, Optional, Tuple
 
@@ -184,6 +190,15 @@ class Game:
         self.stopped = None          # why the game stopped, once it has
         self.toast, self.toast_until, self.toast_bad = "", 0.0, False
         self.shown = 0               # frames run since the window opened
+        # the console thread's side: the core lock covers every call into the core and the
+        # save timer; the stage lock covers the copies of the screens it hands to the window
+        self.core_lock = threading.RLock()
+        self.stage_lock = threading.Lock()
+        self.staged = [C.create_string_buffer(w * c3.H * 4) for w in (c3.TOP_W, c3.BOTTOM_W)]
+        self.fresh = False           # a frame was staged since the last upload
+        self.frame_ready = threading.Event()
+        self.input = (0, (0, 0), (0, 0), None)
+        self.thread: Optional[threading.Thread] = None
         if moved:
             self.say(moved, bad=not moved.startswith(("Brought", "Took")))
 
@@ -262,8 +277,8 @@ class Game:
         if not self.shown:
             self.say("NOTHING TO SCREENSHOT YET", bad=True)
             return
-        top = C.string_at(self.core.screen(0), c3.TOP_W * c3.H * 4)
-        bottom = C.string_at(self.core.screen(1), c3.BOTTOM_W * c3.H * 4)
+        with self.stage_lock:
+            top, bottom = (b.raw for b in self.staged)
         name = f"{self.name} {time.strftime('%Y-%m-%d %H-%M-%S')}.png"
         try:
             os.makedirs(paths.SCREENSHOTS, exist_ok=True)
@@ -273,16 +288,18 @@ class Game:
             self.say(f"SCREENSHOT NOT SAVED: {e.strerror}", bad=True)
 
     def reset(self):
-        self.flush_save(force=bool(self.save_due))
-        err = self.core.reset()
-        if err:
-            self.say(f"COULDN'T RESET: {err}".upper(), bad=True)
-            return
-        self.stopped = None
+        with self.core_lock:
+            self.flush_save(force=bool(self.save_due))
+            err = self.core.reset()
+            if err:
+                self.say(f"COULDN'T RESET: {err}".upper(), bad=True)
+                return
+            self.stopped = None
         self.say("RESET")
 
     def save_state(self, n: int):
-        data = self.core.state_data()
+        with self.core_lock:
+            data = self.core.state_data()
         if not data:
             self.say(f"STATE {n} NOT SAVED: OUT OF MEMORY", bad=True)
             return
@@ -299,11 +316,14 @@ class Game:
         except OSError:
             self.say(f"NO STATE IN SLOT {n}", bad=True)
             return
-        rc = self.core.load_state(data)
+        with self.core_lock:
+            rc = self.core.load_state(data)
+            if rc == 0:
+                self.stopped = None
+                # the game's saves went back with it: the save file follows, as on the other
+                # systems
+                self.save_due = time.monotonic() + SAVE_DELAY
         if rc == 0:
-            self.stopped = None
-            # the game's saves went back with it: the save file follows, as on the other systems
-            self.save_due = time.monotonic() + SAVE_DELAY
             self.say(f"STATE {n} LOADED")
         elif rc == -1:
             self.say(f"STATE {n} IS FROM ANOTHER VERSION OR DAMAGED", bad=True)
@@ -432,7 +452,8 @@ class Game:
                 elif axis <= sdl.AXIS_RIGHTY:
                     self.sticks[axis] = value if abs(value) > STICK_DEAD else 0
 
-    def send_input(self):
+    def read_input(self):
+        """What the controls say now, for the console thread to hand to the core."""
         lx, ly, rx, ry = (v / 32767 for v in self.sticks)
         if self.arrows:
             lx = sum(ARROWS[a][0] for a in self.arrows)
@@ -443,7 +464,7 @@ class Game:
         if keys & c3.UP and keys & c3.DOWN:
             keys &= ~(c3.UP | c3.DOWN)
         touch = self.touch_point() if self.touching else None
-        self.core.set_input(keys, stick(lx, -ly), stick(rx, -ry), touch)
+        self.input = (keys, stick(lx, -ly), stick(rx, -ry), touch)
 
     # ── drawing ──
     def draw(self):
@@ -473,14 +494,21 @@ class Game:
         S.SDL_RenderPresent(r)
 
     def upload(self):
+        """The newest staged frame onto the textures."""
         S = sdl.lib()
-        for screen, w in ((0, c3.TOP_W), (1, c3.BOTTOM_W)):
-            S.SDL_UpdateTexture(self.textures[screen], None, self.core.screen(screen), w * 4)
+        with self.stage_lock:
+            if not self.fresh:
+                return
+            self.fresh = False
+            for screen, w in ((0, c3.TOP_W), (1, c3.BOTTOM_W)):
+                S.SDL_UpdateTexture(self.textures[screen], None, self.staged[screen], w * 4)
 
-    # ── main loop ──
+    # ── the console thread ──
     def step(self):
+        """Runs a frame (a few while fast-forwarding), stages the screens and queues the sound.
+        Called with the core lock held."""
         S = sdl.lib()
-        self.send_input()
+        self.core.set_input(*self.input)
         for _ in range(FF_FRAMES if self.ff else 1):
             self.core.run_frame()
             self.shown += 1
@@ -489,37 +517,64 @@ class Game:
                 self.stopped = "THE GAME STOPPED: " + reason.upper()
                 print(f"spark-play: the game stopped: {reason}", file=sys.stderr)
                 break
-        self.upload()
+        with self.stage_lock:
+            for screen, w in ((0, c3.TOP_W), (1, c3.BOTTOM_W)):
+                C.memmove(self.staged[screen], self.core.screen(screen), w * c3.H * 4)
+            self.fresh = True
+        self.frame_ready.set()
         buf, n = self.core.audio()
         while n:
             if self.stream and not self.ff:
                 S.SDL_PutAudioStreamData(self.stream, buf, n)
             buf, n = self.core.audio()
 
-    def run(self):
+    def console_loop(self):
         S = sdl.lib()
         next_t = time.perf_counter()
-        while self.running:
-            self.events()
-            if not self.running:
-                break
-            running = not self.paused and not self.stopped
-            if running:
-                self.step()
-            self.poll_save()
-            self.draw()
-            dt = 1.0 / self.fps
-            if self.stream and running and not self.ff:
-                queued = S.SDL_GetAudioStreamQueued(self.stream) / (4 * c3.AUDIO_RATE)
-                dt *= 1 + max(-0.01, min(0.01, (queued - AUDIO_TARGET) * 0.4))
-            if not running:
-                dt = 1 / 30
-            next_t += dt
-            now = time.perf_counter()
-            if next_t - now > 0:
-                S.SDL_DelayPrecise(int((next_t - now) * 1e9))
-            elif now - next_t > 0.1:
-                next_t = now
+        try:
+            while self.running:
+                running = not self.paused and not self.stopped
+                with self.core_lock:
+                    if running:
+                        self.step()
+                    self.poll_save()
+                dt = 1.0 / self.fps
+                if self.stream and running and not self.ff:
+                    queued = S.SDL_GetAudioStreamQueued(self.stream) / (4 * c3.AUDIO_RATE)
+                    dt *= 1 + max(-0.01, min(0.01, (queued - AUDIO_TARGET) * 0.4))
+                if not running:
+                    dt = 1 / 30
+                next_t += dt
+                now = time.perf_counter()
+                if next_t - now > 0:
+                    S.SDL_DelayPrecise(int((next_t - now) * 1e9))
+                elif now - next_t > 0.1:
+                    next_t = now
+        except BaseException as e:      # never leave the window up over a dead console
+            self.stopped = f"THE CONSOLE THREAD FAILED: {e}".upper()
+            print(f"spark-play: the console thread failed: {e!r}", file=sys.stderr)
+            self.frame_ready.set()
+
+    # ── the window thread ──
+    def run(self):
+        self.thread = threading.Thread(target=self.console_loop, name="spark-3ds-console",
+                                       daemon=True)
+        self.thread.start()
+        try:
+            while self.running:
+                self.events()
+                if not self.running:
+                    break
+                self.read_input()
+                self.upload()
+                self.draw()
+                # draw again when the console has a new frame, and at least 30 times a second
+                # for the pause screen and toasts
+                self.frame_ready.wait(1 / 30)
+                self.frame_ready.clear()
+        finally:
+            self.running = False
+            self.thread.join()
 
     def close(self):
         S = sdl.lib()

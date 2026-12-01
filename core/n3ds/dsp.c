@@ -29,7 +29,8 @@
 #define FRAME_TICKS (FRAME_SAMPLES * 8192ull)   /* the DSP runs at the ARM clock / 8192 */
 
 /* The structure addresses the audio firmware reports, in order (3dbrew) */
-enum { ST_COUNTER, ST_CONFIGS, ST_STATUSES, ST_COEFS, ST_DSPCONFIG, ST_DSPSTATUS, ST_FINAL };
+enum { ST_COUNTER, ST_CONFIGS, ST_STATUSES, ST_COEFS, ST_DSPCONFIG, ST_DSPSTATUS, ST_FINAL,
+       ST_AUXMIX };
 static const u16 audio_structs[15] = {
     0xBFFF, /* frame counter */
     0x9E92, /* source configurations, 24 x 0xC0 bytes */
@@ -38,7 +39,7 @@ static const u16 audio_structs[15] = {
     0x9430, /* DSP configuration */
     0x8400, /* DSP status */
     0x8540, /* final samples, 160 stereo */
-    0x9492, /* intermediate mix samples */
+    0x9492, /* intermediate mix samples: the aux buses, for the game's effects */
     0x8710, /* compressor table */
     0x8410, /* debug */
     0xA912, 0xAA12, 0xAAD2, 0xAC52, 0xAC5C,
@@ -77,9 +78,25 @@ static const u16 audio_structs[15] = {
 #define CF_SYNC 0x10000000u
 
 #define STATUS_SIZE 12
+
+/* The DSP configuration (libctru's DspMasterStatus): offsets and dirty flags */
+#define DC_SIZE 0xC4
 #define DC_FLAGS 0x00
 #define DC_VOLUME 0x04
+#define DC_AUX_RETURN 0x08   /* 2 floats */
+#define DC_AUX_BYPASS 0x24   /* 2 halfwords */
+#define DC_AUX_ENABLE 0x28   /* 2 halfwords */
 #define DF_VOLUME 0x00010000u
+#define DF_AUX_BYPASS(i) (0x00000040u << (i))
+#define DF_AUX_ENABLE(i) (0x00000100u << (i))
+#define DF_AUX_RETURN(i) (0x01000000u << (i))
+
+/* The intermediate mix: each aux bus's frame as 32-bit samples, one block of 160 per speaker
+ * (front left, front right, back left, back right). Unlike the DSP's other 32-bit values these
+ * are in the ARM's order, since the game's code works on them directly. The DSP hands a bus over through it each frame, the game runs
+ * its effects (reverb, delay) over the samples where they are, and the next frame mixes what's
+ * there back into the main bus. */
+#define AUXMIX_BUS (4 * FRAME_SAMPLES * 4)
 
 static void reply(u32 *cmd, u32 id, int normal, int translate, u32 rc) {
     cmd[0] = IPC_HDR(id, normal, translate);
@@ -190,6 +207,8 @@ static void pipe_write(n3ds *s, int pipe, const u8 *data, u32 len) {
         pipe_push(d, PIPE_AUDIO, msg, sizeof msg);
         for (int i = 0; i < N3DS_DSP_SOURCES; i++) src_reset(&d->src[i]);
         d->volume = 1.0f;
+        d->aux_on[0] = d->aux_on[1] = d->aux_bypass[0] = d->aux_bypass[1] = 0;
+        d->aux_return[0] = d->aux_return[1] = 1.0f;
         d->have_counter = 0;
         d->next_frame = n3ds_now(s) + FRAME_TICKS;
         d->running = 1;
@@ -349,8 +368,8 @@ static void read_config(n3ds *s, int reg, int i) {
             c->changed = 0;
         }
     }
-    if (f & CF_MIX)
-        for (int k = 0; k < 4; k++) c->mix[k] = rdf(p + SC_MIX + k * 4);
+    if (f & CF_MIX)   /* three flags, one per bus, always set together */
+        for (int k = 0; k < 12; k++) c->mix[k] = rdf(p + SC_MIX + k * 4);
     if (f & CF_RATE) {
         float r = rdf(p + SC_RATE);
         c->rate = r > 0 && r < 64 ? r : 1.0f;
@@ -422,6 +441,27 @@ static void write_status(n3ds *s, int i) {
     }
 }
 
+/* The DSP configuration: only the parts the game marked as changed */
+static void read_master(n3ds *s, int reg) {
+    n3ds_dsp *d = &s->audio;
+    u8 *m = region(s, ST_DSPCONFIG, reg, DC_SIZE);
+    if (!m) return;
+    u32 f = rd32(m + DC_FLAGS);
+    if (f & DF_VOLUME) {
+        float v = rdf(m + DC_VOLUME);
+        d->volume = v >= 0 && v < 8 ? v : 1.0f;
+    }
+    for (int a = 0; a < 2; a++) {
+        if (f & DF_AUX_ENABLE(a)) d->aux_on[a] = rd16(m + DC_AUX_ENABLE + a * 2) != 0;
+        if (f & DF_AUX_BYPASS(a)) d->aux_bypass[a] = rd16(m + DC_AUX_BYPASS + a * 2) != 0;
+        if (f & DF_AUX_RETURN(a)) {
+            float v = rdf(m + DC_AUX_RETURN + a * 4);
+            d->aux_return[a] = v >= 0 && v < 8 ? v : 1.0f;
+        }
+    }
+    wr32(m + DC_FLAGS, 0);
+}
+
 static void push_out(n3ds_dsp *d, s16 l, s16 r) {
     u32 cap = sizeof d->out / sizeof d->out[0] / 2;
     if (d->out_w - d->out_r >= cap) d->out_r++;   /* nobody reads: drop the oldest */
@@ -443,23 +483,17 @@ static void audio_frame(n3ds *s) {
         d->last_counter = n;
         for (int i = 0; i < N3DS_DSP_SOURCES; i++) d->src[i].changed = 0;   /* seen */
         for (int i = 0; i < N3DS_DSP_SOURCES; i++) read_config(s, reg, i);
-        u8 *m = region(s, ST_DSPCONFIG, reg, 8);
-        if (m) {
-            u32 f = rd32(m + DC_FLAGS);
-            if (f & DF_VOLUME) {
-                float v = rdf(m + DC_VOLUME);
-                d->volume = v >= 0 && v < 8 ? v : 1.0f;
-            }
-            wr32(m + DC_FLAGS, 0);
-        }
+        read_master(s, reg);
     }
 
-    float mix[FRAME_SAMPLES][2];
-    memset(mix, 0, sizeof mix);
+    /* each source into the three buses, four speakers each */
+    float bus[3][4][FRAME_SAMPLES];
+    memset(bus, 0, sizeof bus);
     for (int i = 0; i < N3DS_DSP_SOURCES; i++) {
         n3ds_dsp_src *c = &d->src[i];
         if (!c->playing || !c->have_cur) continue;
-        float gl = c->mix[0] + c->mix[2], gr = c->mix[1] + c->mix[3];   /* back folds into front */
+        int sends = 1 | (d->aux_on[0] && (c->mix[4] || c->mix[5] || c->mix[6] || c->mix[7])) << 1 |
+                    (d->aux_on[1] && (c->mix[8] || c->mix[9] || c->mix[10] || c->mix[11])) << 2;
         for (int k = 0; k < FRAME_SAMPLES && c->have_cur; k++) {
             while (c->frac >= 1.0f) {
                 c->s0[0] = c->s1[0];
@@ -477,16 +511,56 @@ static void audio_frame(n3ds *s) {
             }
             l = filter(c, 0, l);
             r = filter(c, 1, r);
-            mix[k][0] += l * gl;
-            mix[k][1] += r * gr;
+            for (int b = 0; b < 3; b++) {
+                if (!(sends >> b & 1)) continue;
+                const float *g = c->mix + b * 4;
+                bus[b][0][k] += l * g[0];
+                bus[b][1][k] += r * g[1];
+                bus[b][2][k] += l * g[2];
+                bus[b][3][k] += r * g[3];
+            }
             c->frac += c->rate;
         }
     }
 
+    /* the aux buses: what the game's effects made of last frame's samples comes back into the
+     * main bus, and this frame's go out to it; with the front bypassed, the front speakers come
+     * straight back instead */
+    for (int a = 0; a < 2; a++) {
+        if (!d->aux_on[a]) continue;
+        float back[4][FRAME_SAMPLES];
+        u8 *im = region(s, ST_AUXMIX, reg, 2 * AUXMIX_BUS);
+        if (!im) continue;
+        im += a * AUXMIX_BUS;
+        for (int ch = 0; ch < 4; ch++)
+            for (int k = 0; k < FRAME_SAMPLES; k++)
+                back[ch][k] = (float)(s32)rd32(im + (ch * FRAME_SAMPLES + k) * 4);
+        if (d->aux_bypass[a])
+            for (int ch = 0; ch < 2; ch++) memcpy(back[ch], bus[1 + a][ch], sizeof back[ch]);
+        for (int ch = 0; ch < 4; ch++)
+            for (int k = 0; k < FRAME_SAMPLES; k++) bus[0][ch][k] += back[ch][k] * d->aux_return[a];
+        for (int r = 0; r < 2; r++) {
+            u8 *out = region(s, ST_AUXMIX, r, 2 * AUXMIX_BUS);
+            if (!out) continue;
+            out += a * AUXMIX_BUS;
+            for (int ch = 0; ch < 4; ch++)
+                for (int k = 0; k < FRAME_SAMPLES; k++) {
+                    float v = bus[1 + a][ch][k];
+                    s32 w = v >= 2147483520.0f ? INT32_MAX : v <= -2147483648.0f ? INT32_MIN
+                                                                                  : (s32)lrintf(v);
+                    wr32(out + (ch * FRAME_SAMPLES + k) * 4, (u32)w);
+                }
+        }
+    }
+
+    /* two speakers: the back ones fold into the front. The output mode (mono, stereo,
+     * surround) isn't followed: games don't agree on what its values mean (Pokemon Y asks for
+     * 0 with the console set to stereo), and stereo is what every game expects to sound right */
     s16 final[FRAME_SAMPLES][2];
     for (int k = 0; k < FRAME_SAMPLES; k++) {
-        final[k][0] = clamp16((s32)lrintf(mix[k][0] * d->volume));
-        final[k][1] = clamp16((s32)lrintf(mix[k][1] * d->volume));
+        float l = bus[0][0][k] + bus[0][2][k], r = bus[0][1][k] + bus[0][3][k];
+        final[k][0] = clamp16((s32)lrintf(l * d->volume));
+        final[k][1] = clamp16((s32)lrintf(r * d->volume));
         push_out(d, final[k][0], final[k][1]);
     }
     for (int r = 0; r < 2; r++) {

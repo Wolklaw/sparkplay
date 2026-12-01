@@ -213,7 +213,8 @@ typedef struct {
     u16 sync;                     /* the game's sync count, echoed in the status */
     u16 last_seq;                 /* the last buffer that finished */
     float rate;                   /* source samples per output sample */
-    float mix[4];                 /* main bus: front left, front right, back left, back right */
+    float mix[12];                /* gains into the main, aux 0 and aux 1 buses; per bus: front
+                                   * left, front right, back left, back right */
     s16 coef[16];                 /* ADPCM predictor pairs */
     s16 mono[2], biquad[5];       /* filter coefficients (1.15 and 2.14) */
     float mono_y, bq_x[2][2], bq_y[2][2];
@@ -238,6 +239,9 @@ typedef struct {
     u16 last_counter;             /* frame counter of the configuration last read */
     u8 have_counter;
     float volume;                 /* master volume */
+    u8 aux_on[2];                 /* the aux buses: on, and front speakers skip the game's effect */
+    u8 aux_bypass[2];
+    float aux_return[2];          /* the volume each aux bus comes back into the main bus at */
     n3ds_dsp_src src[N3DS_DSP_SOURCES];
     s16 out[16384 * 2];           /* mixed stereo samples for the frontend (a ring) */
     u32 out_r, out_w;
