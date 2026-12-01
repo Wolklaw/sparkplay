@@ -28,13 +28,21 @@ int main(int argc, char **argv) {
     const char *path = NULL;
     long frames = 60;
     int trace = 0;
+    u32 dump_at[8], dump_len[8];
+    int ndump = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) trace = 1;
+        else if (!strcmp(argv[i], "-m") && i + 1 < argc && ndump < 8) {
+            /* -m address:length: print that memory at the end */
+            char *end;
+            dump_at[ndump] = (u32)strtoul(argv[++i], &end, 16);
+            dump_len[ndump++] = *end == ':' ? (u32)strtoul(end + 1, NULL, 16) : 0x40;
+        }
         else if (!path) path = argv[i];
         else frames = strtol(argv[i], NULL, 0);
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t]\n");
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-m hexaddr:hexlen]...\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -73,7 +81,20 @@ int main(int argc, char **argv) {
         static const char *st[] = {"free", "ready", "wait", "arbiter", "sleep", "dead"};
         if (t->state == TH_FREE) continue;
         u32 pc = i == s->cur ? s->cpu.pc : t->ctx.pc;
-        printf("  thread %u prio %d %s pc %08x\n", t->id, t->prio, st[t->state], pc);
+        u32 lr = i == s->cur ? s->cpu.r[14] : t->ctx.r[14];
+        u32 sp = i == s->cur ? s->cpu.r[13] : t->ctx.r[13];
+        printf("  thread %u prio %d %s pc %08x lr %08x sp %08x\n", t->id, t->prio, st[t->state],
+               pc, lr, sp);
+    }
+    for (int d = 0; d < ndump; d++) {
+        for (u32 off = 0; off < dump_len[d]; off += 16) {
+            u8 line[16];
+            u32 n = mem_copy_in(s, line, dump_at[d] + off, 16);
+            printf("%08x:", dump_at[d] + off);
+            for (u32 k = 0; k < n; k++) printf(" %02x", line[k]);
+            printf("\n");
+            if (n < 16) break;
+        }
     }
     int halted = s->halted;
     if (halted) printf("halted: %s\n", s->halt_reason);

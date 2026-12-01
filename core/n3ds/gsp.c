@@ -8,7 +8,7 @@
  *   0x800 + thread * 0x200  GPU commands it queued (memory fill, display transfer, ...),
  *                           run when it calls TriggerCmdReqQueue
  * Drawing (command lists, display transfers) isn't done yet: those commands report that
- * they finished, so the game keeps running. Memory fills and DMA copies are done. */
+ * they finished (a little later, like the real GPU), so the game keeps running. Memory fills and DMA copies are done. */
 #include "n3ds.h"
 #include <string.h>
 
@@ -42,8 +42,63 @@ static void interrupt(n3ds *s, int irq) {
     kernel_signal_event(s, s->gsp.event_obj);
 }
 
+/* GPU work takes time on the real console, and games count on it: they mark the GPU busy
+ * after they submit, so a "done" that arrives during the submit itself gets lost. Each
+ * finished job reports after a short delay instead. */
+#define GPU_DONE_TICKS 0x8000u   /* ~120 µs */
+
+static void interrupt_later(n3ds *s, int irq) {
+    n3ds_gsp *g = &s->gsp;
+    if (g->npend >= (int)sizeof g->pend_irq) {
+        interrupt(s, irq);
+        return;
+    }
+    g->pend_irq[g->npend] = (u8)irq;
+    g->pend_due[g->npend++] = n3ds_now(s) + GPU_DONE_TICKS;
+    s->cpu.stop = 1;   /* so the frame loop sees the new deadline */
+}
+
+void gsp_run_due(n3ds *s, u64 now) {
+    n3ds_gsp *g = &s->gsp;
+    int i = 0;
+    while (i < g->npend) {
+        if (g->pend_due[i] > now) {
+            i++;
+            continue;
+        }
+        int irq = g->pend_irq[i];
+        g->npend--;
+        memmove(g->pend_irq + i, g->pend_irq + i + 1, (size_t)(g->npend - i));
+        memmove(g->pend_due + i, g->pend_due + i + 1, (size_t)(g->npend - i) * sizeof(u64));
+        interrupt(s, irq);   /* in order: jobs queued together finish in the order sent */
+    }
+}
+
+u64 gsp_next_event(const n3ds *s) {
+    u64 next = ~0ull;
+    for (int i = 0; i < s->gsp.npend; i++)
+        if (s->gsp.pend_due[i] < next) next = s->gsp.pend_due[i];
+    return next;
+}
+
+/* The game posts each new framebuffer in shared memory (0x200 + screen * 0x40): a header
+ * (index of the newer entry, "update" flag), then two 0x1C-byte entries laid out like
+ * SetBufferSwap's. At vblank the swap happens and the flag clears; games wait on that. */
+static void apply_swaps(n3ds *s) {
+    u8 *sh = shared(s);
+    if (!s->gsp.registered || !sh) return;
+    for (int scr = 0; scr < 2; scr++) {
+        u8 *fi = sh + 0x200 + scr * 0x40;   /* thread 0 */
+        if (!fi[1]) continue;
+        u32 idx = fi[0] & 1;
+        memcpy(s->gsp.fb[scr], fi + 4 + idx * 0x1C, 0x1C);
+        fi[1] = 0;
+    }
+}
+
 void gsp_vblank(n3ds *s) {
     if (s->halted) return;
+    apply_swaps(s);
     interrupt(s, IRQ_PDC0);
     interrupt(s, IRQ_PDC1);
 }
@@ -80,21 +135,21 @@ static void run_command(n3ds *s, const u32 *c) {
     case 0x00: { /* RequestDma: source, destination, size */
         u8 *src = mem_host(s, c[1], c[3]), *dst = mem_host(s, c[2], c[3]);
         if (src && dst && c[3]) memmove(dst, src, c[3]);
-        interrupt(s, IRQ_DMA);
+        interrupt_later(s, IRQ_DMA);
         return;
     }
     case 0x01:   /* SubmitGpuCommandList: drawing comes with the GPU */
-        interrupt(s, IRQ_P3D);
+        interrupt_later(s, IRQ_P3D);
         return;
     case 0x02:   /* MemoryFill: two buffers */
         memory_fill(s, c[1], c[2], c[3], c[7] & 0xFFFF);
         memory_fill(s, c[4], c[5], c[6], c[7] >> 16);
-        if (c[1]) interrupt(s, IRQ_PSC0);
-        if (c[4]) interrupt(s, IRQ_PSC1);
+        if (c[1]) interrupt_later(s, IRQ_PSC0);
+        if (c[4]) interrupt_later(s, IRQ_PSC1);
         return;
     case 0x03:   /* DisplayTransfer */
     case 0x04:   /* TextureCopy */
-        interrupt(s, IRQ_PPF);
+        interrupt_later(s, IRQ_PPF);
         return;
     case 0x05:   /* FlushCacheRegions */
         return;

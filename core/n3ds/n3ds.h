@@ -146,6 +146,9 @@ typedef struct {
     int nregs;
     u32 fb[2][8];                 /* per screen, from SetBufferSwap: active, left, right,
                                      stride, format, select, unknown */
+    u8 pend_irq[32];              /* GPU work that finishes later: which interrupt, when */
+    u64 pend_due[32];
+    int npend;
 } n3ds_gsp;
 
 /* Button bits, as the game sees them */
@@ -295,6 +298,8 @@ void mem_update_shared(n3ds *s);
 int kernel_init(n3ds *s);
 void kernel_run_due(n3ds *s, u64 now);
 u64 kernel_next_event(n3ds *s);
+void gsp_run_due(n3ds *s, u64 now);
+u64 gsp_next_event(const n3ds *s);
 int kernel_pick(n3ds *s);
 void kernel_switch(n3ds *s, int thread);
 int kernel_alive(n3ds *s);

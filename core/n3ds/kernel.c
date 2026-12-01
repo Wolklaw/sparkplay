@@ -374,10 +374,11 @@ void kernel_run_due(n3ds *s, u64 now) {
             make_ready(s, i);
         }
     }
+    gsp_run_due(s, now);
 }
 
 u64 kernel_next_event(n3ds *s) {
-    u64 next = NEVER;
+    u64 next = gsp_next_event(s);
     for (int i = 0; i < s->timer_count; i++) {
         n3ds_obj *o = &s->objs[s->timers[i]];
         if (o->u.tm.active && o->u.tm.next < next) next = o->u.tm.next;
