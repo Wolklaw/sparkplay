@@ -348,18 +348,31 @@ static u32 new_session(n3ds *s, const char *service, u32 kind, u32 *handle, n3ds
     return R_OK;
 }
 
-/* The game's RomFS as one file: offset 0 is the level 3 header */
+/* A file of the game's own NCCH. The path is a type, then for the ExeFS the name of the
+ * section (icon, banner, logo...) in 8 bytes. Type 0 is the RomFS as one file, offset 0
+ * being the level 3 header. */
 static u32 open_self(n3ds *s, const u8 *bin, u32 binlen, u32 *handle) {
-    u32 type = 0xFFFFFFFFu;
-    if (binlen >= 4) memcpy(&type, bin, 4);
-    if (type != 0 || !s->has_romfs) {
+    u32 type = binlen >= 4 ? rd_le32(bin, binlen, 0) : 0xFFFFFFFFu;
+    u64 base, size;
+    if (type == 0 && s->has_romfs) {
+        base = s->romfs.base;
+        size = s->title.romfs_offset + s->title.romfs_size - base;
+    } else if (type == 2 && binlen >= 12) {
+        char name[9] = {0};
+        memcpy(name, bin + 4, 8);
+        u32 len;
+        if (n3ds_exefs_find(&s->title, s->read, s->read_user, name, &base, &len)) {
+            if (s->trace) n3ds_log(s, "fs: the game has no ExeFS file \"%s\"", name);
+            return R_FS_NOT_FOUND;
+        }
+        size = len;
+    } else {
         n3ds_log(s, "fs: SelfNCCH file type %u isn't supported yet", type);
         return R_FS_NOT_FOUND;
     }
     n3ds_obj *o;
     u32 rc = new_session(s, "fs:file", SES_ROM, handle, &o);
     if (rc) return rc;
-    u64 base = s->romfs.base, size = s->title.romfs_offset + s->title.romfs_size - base;
     o->u.ses.data[1] = (u32)base;
     o->u.ses.data[2] = (u32)(base >> 32);
     o->u.ses.data[3] = (u32)size;
@@ -401,6 +414,15 @@ static u32 open_node(n3ds *s, n3ds_fs_store *st, const char *path, u32 flags, u3
     o->u.ses.data[1] = (u32)store_index(s, st);
     o->u.ses.data[2] = (u32)i;
     o->u.ses.data[3] = flags;
+    /* Opening a file takes real time on a console, and games that open many show
+     * progress by polling from another thread once a frame (Mario Maker reads all 220
+     * course headers on boot and only finishes once it has seen the last count).
+     * Answering at once ends the job between two polls and the progress bar waits
+     * forever. A save is one image whose tables are already read: about 1 ms. Each
+     * file of extra data is its own container on the SD card or NAND, found by an
+     * encrypted path and checked against its hash tree before the first read: about
+     * 20 ms, a little more than a frame. */
+    s->ipc_busy_ns += st->kind == ARCH_SAVEDATA ? 1000000 : 20000000;
     return R_OK;
 }
 
