@@ -615,6 +615,16 @@ void fs_file_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         reply(cmd, id, 2, 0, R_OK);
         cmd[2] = 0;
         return;
+    case 0x080C: { /* OpenLinkFile: a second handle on the same file */
+        u32 h = 0;
+        n3ds_obj *o;
+        u32 rc = new_session(s, "fs:file", d[0], &h, &o);
+        if (rc == R_OK) memcpy(o->u.ses.data, d, sizeof o->u.ses.data);
+        reply(cmd, id, 1, 2, rc);
+        cmd[2] = 0x10;
+        cmd[3] = h;
+        return;
+    }
     }
     ipc_stub(s, ses, cmd);
 }
