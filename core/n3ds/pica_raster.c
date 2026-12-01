@@ -129,8 +129,33 @@ static void etc1_texel(u64 blk, u32 x, u32 y, u8 out[4]) {
 static u8 x4(u32 v) { return (u8)((v & 15) * 17); }
 static u8 x5(u32 v) { return (u8)((v & 31) << 3 | (v & 31) >> 2); }
 
+/* Decoding an ETC1 texel means decoding most of its block, and bilinear filtering reads
+ * four texels per pixel, mostly from blocks the pixels around it read too. So each
+ * rasterizer thread keeps whole blocks decoded, looked up by the block's own bits (the
+ * colour half, and the alpha half or all ones without one): the same bits always decode
+ * the same, so a texture changing under the cache can't leave it stale. */
+#define ETC_SETS 256
+typedef struct {
+    u64 blk[ETC_SETS], alpha[ETC_SETS];
+    u32 px[ETC_SETS][16];         /* RGBA bytes, texel x * 4 + y */
+    u8 valid[ETC_SETS];
+} etc_cache;
+
+static const u32 *etc_block(etc_cache *ec, u64 blk, u64 alpha) {
+    u32 set = (u32)((blk * 0x9E3779B97F4A7C15ull ^ alpha * 0xD6E8FEB86659FD93ull) >> 56);
+    if (ec->valid[set] && ec->blk[set] == blk && ec->alpha[set] == alpha) return ec->px[set];
+    ec->valid[set] = 1, ec->blk[set] = blk, ec->alpha[set] = alpha;
+    for (u32 i = 0; i < 16; i++) {
+        u8 c[4];
+        etc1_texel(blk, i >> 2, i & 3, c);
+        c[3] = x4((u32)(alpha >> (i * 4)));
+        memcpy(&ec->px[set][i], c, 4);
+    }
+    return ec->px[set];
+}
+
 /* Texel (x, y) of a texture in format fmt, w pixels wide */
-static void texel(const u8 *base, u32 fmt, u32 x, u32 y, u32 w, u8 c[4]) {
+static void texel(etc_cache *ec, const u8 *base, u32 fmt, u32 x, u32 y, u32 w, u8 c[4]) {
     if (fmt >= 12) {   /* ETC1 / ETC1A4: 4x4 blocks, four per 8x8 tile in Z order */
         u32 tile = (y >> 3) * (w >> 3) + (x >> 3);
         u32 sub = (x >> 2 & 1) | (y >> 2 & 1) << 1;
@@ -142,8 +167,7 @@ static void texel(const u8 *base, u32 fmt, u32 x, u32 y, u32 w, u8 c[4]) {
             b += 8;
         }
         memcpy(&blk, b, 8);
-        etc1_texel(blk, x & 3, y & 3, c);
-        if (fmt == 13) c[3] = x4((u32)(alpha >> (((x & 3) * 4 + (y & 3)) * 4)));
+        memcpy(c, &etc_block(ec, blk, alpha)[(x & 3) * 4 + (y & 3)], 4);
         return;
     }
     u32 i = tile_off(x, y, w);
@@ -278,30 +302,30 @@ static int wrap(int i, int n, u32 mode) {
     return clampi(i, 0, n - 1);                              /* clamp to edge */
 }
 
-static void fetch(const texunit *t, const texlevel *l, int x, int y, u8 c[4]) {
+static void fetch(etc_cache *ec, const texunit *t, const texlevel *l, int x, int y, u8 c[4]) {
     x = wrap(x, l->w, t->wrap_s);
     y = wrap(y, l->h, t->wrap_t);
     if (x < 0 || y < 0) {
         memcpy(c, t->border, 4);
         return;
     }
-    texel(l->data, t->fmt, (u32)x, (u32)(l->h - 1 - y), (u32)l->w, c);
+    texel(ec, l->data, t->fmt, (u32)x, (u32)(l->h - 1 - y), (u32)l->w, c);
 }
 
-static void sample_level(const texunit *t, const texlevel *l, int linear, float u, float v, u8 out[4]) {
+static void sample_level(etc_cache *ec, const texunit *t, const texlevel *l, int linear, float u, float v, u8 out[4]) {
     float fx = u * (float)l->w, fy = v * (float)l->h;
     if (!linear) {
-        fetch(t, l, (int)floorf(fx), (int)floorf(fy), out);
+        fetch(ec, t, l, (int)floorf(fx), (int)floorf(fy), out);
         return;
     }
     fx -= 0.5f, fy -= 0.5f;
     int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
     float ax = fx - (float)x0, ay = fy - (float)y0;
     u8 c00[4], c10[4], c01[4], c11[4];
-    fetch(t, l, x0, y0, c00);
-    fetch(t, l, x0 + 1, y0, c10);
-    fetch(t, l, x0, y0 + 1, c01);
-    fetch(t, l, x0 + 1, y0 + 1, c11);
+    fetch(ec, t, l, x0, y0, c00);
+    fetch(ec, t, l, x0 + 1, y0, c10);
+    fetch(ec, t, l, x0, y0 + 1, c01);
+    fetch(ec, t, l, x0 + 1, y0 + 1, c11);
     for (int k = 0; k < 4; k++) {
         float top = c00[k] + (c10[k] - c00[k]) * ax, bot = c01[k] + (c11[k] - c01[k]) * ax;
         out[k] = (u8)(top + (bot - top) * ay + 0.5f);
@@ -312,32 +336,32 @@ static void sample_level(const texunit *t, const texlevel *l, int linear, float 
  * below 0 the texture is magnified: level 0 with the magnification filter. Above it,
  * the minification filter on the nearest level, or on the two levels around lod
  * blended by its fraction. */
-static void sample(const texunit *t, int face, float u, float v, float lod, u8 out[4]) {
+static void sample(etc_cache *ec, const texunit *t, int face, float u, float v, float lod, u8 out[4]) {
     const texlevel *lv = t->lv[face];
     if (!t->need_lod) {
         int l = t->min_level;
-        sample_level(t, &lv[l], l ? t->min_linear : t->mag_linear, u, v, out);
+        sample_level(ec, t, &lv[l], l ? t->min_linear : t->mag_linear, u, v, out);
         return;
     }
     lod = clampf(lod, (float)t->min_level, (float)t->max_level);
     if (lod <= 0) {
-        sample_level(t, &lv[0], t->mag_linear, u, v, out);
+        sample_level(ec, t, &lv[0], t->mag_linear, u, v, out);
         return;
     }
     if (!t->mip_linear) {
         int l = clampi((int)ceilf(lod + 0.5f) - 1, t->min_level, t->max_level);
-        sample_level(t, &lv[l], t->min_linear, u, v, out);
+        sample_level(ec, t, &lv[l], t->min_linear, u, v, out);
         return;
     }
     int l0 = (int)lod;
     float f = lod - (float)l0;
     if (l0 >= t->max_level || f == 0) {
-        sample_level(t, &lv[l0], t->min_linear, u, v, out);
+        sample_level(ec, t, &lv[l0], t->min_linear, u, v, out);
         return;
     }
     u8 a[4], c[4];
-    sample_level(t, &lv[l0], t->min_linear, u, v, a);
-    sample_level(t, &lv[l0 + 1], t->min_linear, u, v, c);
+    sample_level(ec, t, &lv[l0], t->min_linear, u, v, a);
+    sample_level(ec, t, &lv[l0 + 1], t->min_linear, u, v, c);
     for (int k = 0; k < 4; k++) out[k] = (u8)((float)a[k] + (float)(c[k] - a[k]) * f + 0.5f);
 }
 
@@ -389,33 +413,33 @@ static int tex_coord(const texunit *t, int u, u32 texcfg, const float *at, int f
  * shadow, 255 = none), in a buffer whose format is RGBA8 (fincs' public notes). We keep
  * the depth in R, G, B with R the high byte and the strength in A, and the shadow
  * rendering below writes the same layout, so both sides agree. */
-static void shadow_texel(const texunit *t, const texlevel *l, int x, int y, u32 *depth, u32 *strength) {
+static void shadow_texel(etc_cache *ec, const texunit *t, const texlevel *l, int x, int y, u32 *depth, u32 *strength) {
     u8 c[4];
-    fetch(t, l, x, y, c);
+    fetch(ec, t, l, x, y, c);
     *depth = (u32)c[0] << 16 | (u32)c[1] << 8 | c[2];
     *strength = c[3];
 }
 
-static float shadow_test(const texunit *t, const texlevel *l, int x, int y, u32 z) {
+static float shadow_test(etc_cache *ec, const texunit *t, const texlevel *l, int x, int y, u32 z) {
     u32 d, st;
-    shadow_texel(t, l, x, y, &d, &st);
+    shadow_texel(ec, t, l, x, y, &d, &st);
     return z > d ? 0.0f : (float)st / 255.0f;
 }
 
 /* How lit (0..1) a fragment at light-space depth z (0..1) is. The bias is taken off the
  * fragment's depth first, against shadow acne. With linear filtering the four nearest
  * texels are each compared and the results blended (percentage-closer filtering). */
-static float shadow_lookup(const texunit *t, int face, float u, float v, float z, float bias) {
+static float shadow_lookup(etc_cache *ec, const texunit *t, int face, float u, float v, float z, float bias) {
     const texlevel *l = &t->lv[face][0];
     u32 zq = (u32)(clampf(z - bias, 0.0f, 1.0f) * 16777215.0f);
     float fx = u * (float)l->w, fy = v * (float)l->h;
     if (!t->mag_linear)
-        return shadow_test(t, l, (int)floorf(fx), (int)floorf(fy), zq);
+        return shadow_test(ec, t, l, (int)floorf(fx), (int)floorf(fy), zq);
     fx -= 0.5f, fy -= 0.5f;
     int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
     float ax = fx - (float)x0, ay = fy - (float)y0;
-    float s00 = shadow_test(t, l, x0, y0, zq), s10 = shadow_test(t, l, x0 + 1, y0, zq);
-    float s01 = shadow_test(t, l, x0, y0 + 1, zq), s11 = shadow_test(t, l, x0 + 1, y0 + 1, zq);
+    float s00 = shadow_test(ec, t, l, x0, y0, zq), s10 = shadow_test(ec, t, l, x0 + 1, y0, zq);
+    float s01 = shadow_test(ec, t, l, x0, y0 + 1, zq), s11 = shadow_test(ec, t, l, x0 + 1, y0 + 1, zq);
     float top = s00 + (s10 - s00) * ax, bot = s01 + (s11 - s01) * ax;
     return top + (bot - top) * ay;
 }
@@ -424,7 +448,7 @@ static float shadow_lookup(const texunit *t, int face, float u, float v, float z
  * with u and v divided by w unless the shadow register (0x08B) says orthographic (bit 0).
  * A shadow cube map uses (u, v, w) as a direction, with its largest component as the
  * depth. The bias sits in bits 1-23 of the same register, in units of 2^-24. */
-static void shadow_sample(const texunit *t, const float *at, int persp, float bias, u8 out[4]) {
+static void shadow_sample(etc_cache *ec, const texunit *t, const float *at, int persp, float bias, u8 out[4]) {
     float s = at[PV_TC0], q = at[PV_TC0 + 1], w = at[PV_TC0W], tu, tv, z;
     int face = 0;
     if (t->cube) {
@@ -434,7 +458,7 @@ static void shadow_sample(const texunit *t, const float *at, int persp, float bi
         if (persp && w != 0) s /= w, q /= w;
         tu = s, tv = q, z = w;
     }
-    u8 lit = to_u8(shadow_lookup(t, face, tu, tv, z, bias));
+    u8 lit = to_u8(shadow_lookup(ec, t, face, tu, tv, z, bias));
     out[0] = out[1] = out[2] = out[3] = lit;
 }
 
@@ -465,84 +489,6 @@ static void shadow_fragment(const target *t, float pen_l, float pen_h, u32 x, u3
 /* ───────────── colour combiner ───────────── */
 
 static const u32 stage_reg[6] = {0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8};
-
-typedef struct {
-    u8 primary[4], frag_pri[4], frag_sec[4], tex[4][4];
-} sources;
-
-static const u8 *pick(const sources *src, u32 sel, const u8 *prev, const u8 *buf, const u8 *konst) {
-    switch (sel) {
-    case 0: return src->primary;
-    case 1: return src->frag_pri;
-    case 2: return src->frag_sec;
-    case 3: case 4: case 5: case 6: return src->tex[sel - 3];
-    case 13: return buf;
-    case 14: return konst;
-    }
-    return prev;
-}
-
-static void rgb_operand(u32 op, const u8 *c, int o[3]) {
-    switch (op) {
-    case 0: o[0] = c[0], o[1] = c[1], o[2] = c[2]; return;
-    case 1: o[0] = 255 - c[0], o[1] = 255 - c[1], o[2] = 255 - c[2]; return;
-    case 2: o[0] = o[1] = o[2] = c[3]; return;
-    case 3: o[0] = o[1] = o[2] = 255 - c[3]; return;
-    case 4: o[0] = o[1] = o[2] = c[0]; return;
-    case 5: o[0] = o[1] = o[2] = 255 - c[0]; return;
-    case 8: o[0] = o[1] = o[2] = c[1]; return;
-    case 9: o[0] = o[1] = o[2] = 255 - c[1]; return;
-    case 12: o[0] = o[1] = o[2] = c[2]; return;
-    case 13: o[0] = o[1] = o[2] = 255 - c[2]; return;
-    }
-    o[0] = c[0], o[1] = c[1], o[2] = c[2];
-}
-
-static u8 alpha_operand(u32 op, const u8 *c) {
-    switch (op) {
-    case 0: return c[3];
-    case 1: return 255 - c[3];
-    case 2: return c[0];
-    case 3: return 255 - c[0];
-    case 4: return c[1];
-    case 5: return 255 - c[1];
-    case 6: return c[2];
-    case 7: return 255 - c[2];
-    }
-    return c[3];
-}
-
-static int combine(u32 op, int a, int b, int c) {
-    switch (op) {
-    case 0: return a;
-    case 1: return a * b / 255;
-    case 2: return a + b;
-    case 3: return a + b - 128;
-    case 4: return (a * c + b * (255 - c)) / 255;
-    case 5: return a - b;
-    case 8: return a * b / 255 + c;
-    case 9: return (a + b > 255 ? 255 : a + b) * c / 255;
-    }
-    return a;
-}
-
-static inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
-
-/* combine() on three channels at once, clamped, scaled and clamped again */
-static void combine3(u32 op, const int a[3], const int b[3], const int c[3], int sc, int o[3]) {
-    int v[3];
-    switch (op) {
-    case 1: for (int k = 0; k < 3; k++) v[k] = a[k] * b[k] / 255; break;
-    case 2: for (int k = 0; k < 3; k++) v[k] = a[k] + b[k]; break;
-    case 3: for (int k = 0; k < 3; k++) v[k] = a[k] + b[k] - 128; break;
-    case 4: for (int k = 0; k < 3; k++) v[k] = (a[k] * c[k] + b[k] * (255 - c[k])) / 255; break;
-    case 5: for (int k = 0; k < 3; k++) v[k] = a[k] - b[k]; break;
-    case 8: for (int k = 0; k < 3; k++) v[k] = a[k] * b[k] / 255 + c[k]; break;
-    case 9: for (int k = 0; k < 3; k++) v[k] = (a[k] + b[k] > 255 ? 255 : a[k] + b[k]) * c[k] / 255; break;
-    default: for (int k = 0; k < 3; k++) v[k] = a[k]; break;
-    }
-    for (int k = 0; k < 3; k++) o[k] = clamp8(clamp8(v[k]) * sc);
-}
 
 /* The combiner set-up, read from the registers once per triangle */
 typedef struct {
@@ -607,50 +553,146 @@ static void combiner_setup(const n3ds_pica *p, comb_cfg *c) {
     }
 }
 
-/* Colours move between stages as whole words, so no wide load ever reads bytes that
- * were just stored one at a time */
-typedef union { u32 w; u8 b[4]; } rgba;
+/* ───────────── shading in batches ─────────────
+ *
+ * The rasterizer collects up to BATCH fragments of a triangle's row that pass the early
+ * tests, then shades them together one step at a time: every fragment's attributes, then
+ * every fragment's texture unit 0, and so on, and the combiner stage by stage. The
+ * per-draw choices (which texture format, which combiner operation) are then made once
+ * per step instead of once per fragment, and the combiner's inner loops are plain
+ * arithmetic over arrays that the compiler turns into vector code. Fragments of one
+ * triangle never share a pixel, so shading them in a different order changes nothing. */
+#define BATCH 32
 
-static inline u32 pack(int r, int g, int b, int a) {
-    return (u32)r | (u32)g << 8 | (u32)b << 16 | (u32)a << 24;
+enum { SRC_PRIMARY, SRC_FRAG_PRI, SRC_FRAG_SEC, SRC_TEX0, SRC_COUNT = 7 };
+
+/* One rasterizer thread's scratch memory, kept between draws */
+typedef struct {
+    etc_cache etc;
+    int px[BATCH];
+    u32 off[BATCH];
+    float l0[BATCH], l1[BATCH], l2[BATCH], rw[BATCH], w[BATCH], depth[BATCH];
+    float at[BATCH][PV_COUNT], atx[BATCH][PV_COUNT], aty[BATCH][PV_COUNT];
+    u32 src[SRC_COUNT][BATCH];    /* combiner sources 0-6: primary colour, fragment primary
+                                   * and secondary, textures 0-3; RGBA bytes in a word */
+    u32 res[2][BATCH], buf[BATCH], next[BATCH], kon[BATCH];
+    int rgb[3][3][BATCH], al[3][BATCH], dot[BATCH], o[3][BATCH], a[BATCH];
+} shade_ctx;
+
+/* The colours a combiner source selector picks (unused numbers mean the previous stage) */
+static const u32 *pick(const shade_ctx *sc, u32 sel, const u32 *prev, const u32 *kon) {
+    if (sel < SRC_COUNT) return sc->src[sel];
+    if (sel == 13) return sc->buf;
+    if (sel == 14) return kon;
+    return prev;
 }
 
-static void combiners(const comb_cfg *c, const sources *src, u8 out[4]) {
-    rgba prev, buf, next;
-    prev.w = 0;
-    memcpy(&buf.w, c->buf, 4);
-    next.w = buf.w;
-    for (int i = 0; i < c->n; i++) {
-        const stage_cfg *st = &c->st[i];
-        u32 res;
+/* An RGB operand: the colour, one of its channels in all three, or 255 minus either */
+static void rgb_operands(u32 op, const u32 *c, int n, int (*o)[BATCH]) {
+    int byte = -1, inv = 0;
+    switch (op) {
+    case 1: inv = 255; break;
+    case 2: byte = 3; break;
+    case 3: byte = 3, inv = 255; break;
+    case 4: byte = 0; break;
+    case 5: byte = 0, inv = 255; break;
+    case 8: byte = 1; break;
+    case 9: byte = 1, inv = 255; break;
+    case 12: byte = 2; break;
+    case 13: byte = 2, inv = 255; break;
+    }
+    if (byte < 0) {
+        for (int i = 0; i < n; i++) {
+            o[0][i] = (int)((c[i] & 255) ^ (u32)inv);
+            o[1][i] = (int)((c[i] >> 8 & 255) ^ (u32)inv);
+            o[2][i] = (int)((c[i] >> 16 & 255) ^ (u32)inv);
+        }
+        return;
+    }
+    int sh = byte * 8;
+    for (int i = 0; i < n; i++) o[0][i] = o[1][i] = o[2][i] = (int)((c[i] >> sh & 255) ^ (u32)inv);
+}
+
+/* An alpha operand: alpha, red, green or blue, or 255 minus it */
+static void alpha_operands(u32 op, const u32 *c, int n, int *o) {
+    static const u8 byte[8] = {3, 3, 0, 0, 1, 1, 2, 2};
+    int sh = byte[op & 7] * 8;
+    u32 inv = op & 1 ? 255 : 0;
+    for (int i = 0; i < n; i++) o[i] = (int)((c[i] >> sh & 255) ^ inv);
+}
+
+static inline int clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+/* A combine function over one channel of n fragments, clamped, scaled and clamped again */
+static void combine(u32 op, const int *a, const int *b, const int *c, int sc, int n, int *o) {
+    switch (op) {
+    case 1: for (int i = 0; i < n; i++) o[i] = a[i] * b[i] / 255; break;
+    case 2: for (int i = 0; i < n; i++) o[i] = a[i] + b[i]; break;
+    case 3: for (int i = 0; i < n; i++) o[i] = a[i] + b[i] - 128; break;
+    case 4: for (int i = 0; i < n; i++) o[i] = (a[i] * c[i] + b[i] * (255 - c[i])) / 255; break;
+    case 5: for (int i = 0; i < n; i++) o[i] = a[i] - b[i]; break;
+    case 8: for (int i = 0; i < n; i++) o[i] = a[i] * b[i] / 255 + c[i]; break;
+    case 9: for (int i = 0; i < n; i++) o[i] = (a[i] + b[i] > 255 ? 255 : a[i] + b[i]) * c[i] / 255; break;
+    default: for (int i = 0; i < n; i++) o[i] = a[i]; break;
+    }
+    for (int i = 0; i < n; i++) o[i] = clamp8(clamp8(o[i]) * sc);
+}
+
+/* The six stages over n fragments whose sources are in sc->src; returns their colours */
+static const u32 *combiners(const comb_cfg *c, shade_ctx *sc, int n) {
+    u32 *prev = sc->res[0], *res = sc->res[1];
+    u32 b0;
+    memcpy(&b0, c->buf, 4);
+    for (int i = 0; i < n; i++) prev[i] = 0, sc->buf[i] = b0, sc->next[i] = b0;
+    for (int s = 0; s < c->n; s++) {
+        const stage_cfg *st = &c->st[s];
         if (st->pass) {
-            res = prev.w;
+            memcpy(res, prev, (size_t)n * 4);
         } else {
-            int rgb[3][3], al[3], o[3], a;
-            for (int k = 0; k < 3; k++) {
-                rgb_operand(st->rop[k], pick(src, st->rsel[k], prev.b, buf.b, st->konst), rgb[k]);
-                al[k] = alpha_operand(st->aop[k], pick(src, st->asel[k], prev.b, buf.b, st->konst));
+            u32 op = st->op, afn = st->afn;
+            int dot3 = op == 6 || op == 7, adot = op == 7 || afn == 6 || afn == 7;
+            int nr = dot3 ? 2 : operands(op), na = adot ? 0 : operands(afn);
+            if (adot && nr < 2) nr = 2;
+            u32 kw;
+            memcpy(&kw, st->konst, 4);
+            for (int k = 0; k < 3; k++)
+                if ((k < nr && st->rsel[k] == 14) || (k < na && st->asel[k] == 14)) {
+                    for (int i = 0; i < n; i++) sc->kon[i] = kw;
+                    break;
+                }
+            for (int k = 0; k < nr; k++) rgb_operands(st->rop[k], pick(sc, st->rsel[k], prev, sc->kon), n, sc->rgb[k]);
+            for (int k = 0; k < na; k++) alpha_operands(st->aop[k], pick(sc, st->asel[k], prev, sc->kon), n, sc->al[k]);
+            if (dot3 || adot) {   /* DOT3_RGB, DOT3_RGBA */
+                for (int i = 0; i < n; i++) {
+                    int d = 0;
+                    for (int k = 0; k < 3; k++) d += (sc->rgb[0][k][i] * 2 - 255) * (sc->rgb[1][k][i] * 2 - 255);
+                    sc->dot[i] = clamp8(d / 255);
+                }
             }
-            u32 op = st->op;
-            int sc = st->sc, dot = 0;
-            if (op == 6 || op == 7 || st->afn == 6 || st->afn == 7) {   /* DOT3_RGB, DOT3_RGBA */
-                for (int k = 0; k < 3; k++) dot += (rgb[0][k] * 2 - 255) * (rgb[1][k] * 2 - 255);
-                dot = clamp8(dot / 255);
+            if (dot3) {
+                for (int i = 0; i < n; i++) sc->o[0][i] = sc->o[1][i] = sc->o[2][i] = clamp8(sc->dot[i] * st->sc);
+            } else {
+                for (int k = 0; k < 3; k++)
+                    combine(op, sc->rgb[0][k], sc->rgb[1][k], sc->rgb[2][k], st->sc, n, sc->o[k]);
             }
-            if (op == 6 || op == 7) o[0] = o[1] = o[2] = clamp8(dot * sc);
-            else combine3(op, rgb[0], rgb[1], rgb[2], sc, o);
-            if (op == 7) a = dot;
-            else if (st->afn == 6 || st->afn == 7) a = dot;
-            else a = clamp8(clamp8(combine(st->afn, al[0], al[1], al[2])) * st->asc);
-            res = pack(o[0], o[1], o[2], a);
+            const int *a = sc->dot;
+            if (!adot) {
+                combine(afn, sc->al[0], sc->al[1], sc->al[2], st->asc, n, sc->a);
+                a = sc->a;
+            }
+            for (int i = 0; i < n; i++)
+                res[i] = (u32)sc->o[0][i] | (u32)sc->o[1][i] << 8 | (u32)sc->o[2][i] << 16 | (u32)a[i] << 24;
         }
         /* the buffer a stage reads was written two stages earlier */
-        buf.w = next.w;
-        if (st->upd_rgb) next.w = (next.w & 0xFF000000u) | (res & 0xFFFFFFu);
-        if (st->upd_a) next.w = (next.w & 0xFFFFFFu) | (res & 0xFF000000u);
-        prev.w = res;
+        memcpy(sc->buf, sc->next, (size_t)n * 4);
+        if (st->upd_rgb)
+            for (int i = 0; i < n; i++) sc->next[i] = (sc->next[i] & 0xFF000000u) | (res[i] & 0xFFFFFFu);
+        if (st->upd_a)
+            for (int i = 0; i < n; i++) sc->next[i] = (sc->next[i] & 0xFFFFFFu) | (res[i] & 0xFF000000u);
+        u32 *tmp = prev;
+        prev = res, res = tmp;
     }
-    memcpy(out, &prev.w, 4);
+    return prev;
 }
 
 /* ───────────── fragment operations ───────────── */
@@ -921,10 +963,122 @@ static float fog_factor(const rstate *rs, float depth) {
     return clampf(rs->fog_val[i] + rs->fog_diff[i] * (x - (float)i), 0.0f, 1.0f);
 }
 
+/* What every fragment of one triangle shares */
+typedef struct {
+    const wv *v[3];
+    float dax[PV_COUNT], day[PV_COUNT], drwx, drwy;   /* attribute steps for the LOD */
+    int first_attr;
+} tri;
+
+/* Shades and writes the n fragments of row py collected in sc */
+static void shade(const rstate *rs, shade_ctx *sc, const tri *tr, int py, int n) {
+    const target *t = &rs->t;
+    const wv *v0 = tr->v[0], *v1 = tr->v[1], *v2 = tr->v[2];
+    etc_cache *ec = &sc->etc;
+    for (int i = 0; i < n; i++) {
+        float l0 = sc->l0[i], l1 = sc->l1[i], l2 = sc->l2[i], w = sc->w[i];
+        float *at = sc->at[i];
+        for (int k = tr->first_attr; k < PV_COUNT; k++)
+            at[k] = (l0 * v0->a[k] + l1 * v1->a[k] + l2 * v2->a[k]) * w;
+        u8 c[4];
+        for (int k = 0; k < 4; k++) c[k] = to_u8(at[PV_COLOR + k]);
+        memcpy(&sc->src[SRC_PRIMARY][i], c, 4);
+    }
+    if (rs->need_lod) {   /* the attributes one pixel right and one pixel down */
+        for (int i = 0; i < n; i++) {
+            float rw = sc->rw[i];
+            float wx = 1.0f / (rw + tr->drwx), wy = 1.0f / (rw + tr->drwy);
+            for (int k = PV_TC0; k < PV_COUNT; k++) {
+                float a = sc->at[i][k] * rw;
+                sc->atx[i][k] = (a + tr->dax[k]) * wx;
+                sc->aty[i][k] = (a + tr->day[k]) * wy;
+            }
+        }
+    }
+    for (int u = 0; u < 3; u++) {
+        u32 *dst = sc->src[SRC_TEX0 + u];
+        if (!rs->have[u]) {
+            memset(dst, 0, (size_t)n * 4);
+            continue;
+        }
+        const texunit *x = &rs->tex[u];
+        u32 texcfg = rs->texcfg;
+        for (int i = 0; i < n; i++) {
+            u8 c[4];
+            const float *at = sc->at[i];
+            if (x->shadow) {
+                shadow_sample(ec, x, at, rs->shadow_persp, rs->shadow_bias, c);
+            } else {
+                float tu, tv, lod = 0;
+                int face = tex_coord(x, u, texcfg, at, -1, &tu, &tv);
+                if (x->need_lod) {
+                    float ux, vx, uy, vy;
+                    tex_coord(x, u, texcfg, sc->atx[i], face, &ux, &vx);
+                    tex_coord(x, u, texcfg, sc->aty[i], face, &uy, &vy);
+                    float W = (float)x->lv[0][0].w, H = (float)x->lv[0][0].h;
+                    float dux = (ux - tu) * W, dvx = (vx - tv) * H, duy = (uy - tu) * W, dvy = (vy - tv) * H;
+                    float rho2 = fmaxf(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
+                    lod = (rho2 > 0 ? 0.5f * log2f(rho2) : -100.0f) + x->bias;
+                }
+                sample(ec, x, face, tu, tv, lod, c);
+            }
+            memcpy(&dst[i], c, 4);
+        }
+    }
+    u32 *ptex = sc->src[SRC_TEX0 + 3];
+    if (rs->proc.on) {
+        static const int pc[3] = {PV_TC0, PV_TC1, PV_TC2};
+        int k = pc[rs->proc.coord];
+        int plod = pica_proctex_needs_lod(&rs->proc);
+        for (int i = 0; i < n; i++) {
+            const float *at = sc->at[i];
+            float lod = 0;
+            u8 c[4];
+            if (plod)
+                lod = pica_proctex_lod(&rs->proc, at[k], at[k + 1], sc->atx[i][k], sc->atx[i][k + 1],
+                                       sc->aty[i][k], sc->aty[i][k + 1]);
+            pica_proctex_sample(&rs->proc, at[k], at[k + 1], lod, c);
+            memcpy(&ptex[i], c, 4);
+        }
+    } else {
+        memset(ptex, 0, (size_t)n * 4);
+    }
+    const pica_lighting *light = &rs->light;
+    if (light->on) {
+        for (int i = 0; i < n; i++) {
+            u8 tex[4][4], pri[4], sec[4];
+            for (int u = 0; u < 4; u++) memcpy(tex[u], &sc->src[SRC_TEX0 + u][i], 4);
+            pica_light_fragment(light, &sc->at[i][PV_QUAT], &sc->at[i][PV_VIEW], (const u8 (*)[4])tex, pri, sec);
+            memcpy(&sc->src[SRC_FRAG_PRI][i], pri, 4);
+            memcpy(&sc->src[SRC_FRAG_SEC][i], sec, 4);
+        }
+    } else {
+        memset(sc->src[SRC_FRAG_PRI], 0, (size_t)n * 4);
+        memset(sc->src[SRC_FRAG_SEC], 0, (size_t)n * 4);
+    }
+    const u32 *out = combiners(&rs->comb, sc, n);
+    for (int i = 0; i < n; i++) {
+        u8 col[4];
+        memcpy(col, &out[i], 4);
+        float depth = sc->depth[i];
+        if (rs->shadow_mode) {
+            shadow_fragment(t, rs->pen_l, rs->pen_h, (u32)sc->px[i], (u32)py, depth, col[1]);
+            continue;
+        }
+        if (rs->fog) {
+            float f = fog_factor(rs, depth);
+            for (int k = 0; k < 3; k++)
+                col[k] = (u8)lrintf((float)col[k] * f + (float)rs->fog_col[k] * (1.0f - f));
+        }
+        if (rs->early_ds) color_out(&rs->fb, t, sc->off[i], col);
+        else fragment(&rs->fb, t, sc->off[i], depth, col);
+    }
+}
+
 /* Draws the rows of one triangle that belong to this band: tile rows (8 pixels) are dealt
  * out to the bands in turn, so each pixel is only ever touched by one thread, in the
  * order the triangles came. */
-static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, int band, int nbands) {
+static void raster(const rstate *rs, shade_ctx *sc, const wv *v0, const wv *v1, const wv *v2, int band, int nbands) {
     const target *t = &rs->t;
     /* 4 bits of sub-pixel precision */
     s64 x0 = (s64)lrintf(v0->x * 16), y0 = (s64)lrintf(v0->y * 16);
@@ -969,29 +1123,26 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
     s64 bias1 = ((y0 - y2) > 0 || ((y0 - y2) == 0 && (x0 - x2) < 0)) ? 0 : -1;
     s64 bias2 = ((y1 - y0) > 0 || ((y1 - y0) == 0 && (x1 - x0) < 0)) ? 0 : -1;
 
-    const texunit *tex = rs->tex;
-    const int *have = rs->have;
-    u32 texcfg = rs->texcfg;
-    int wbuf = rs->wbuf;
+    int wbuf = rs->wbuf, early_ds = rs->early_ds, color_on = rs->color_on;
     float dscale = rs->dscale, doff = rs->doff;
     float inv_area = 1.0f / (float)area;
-    const pica_lighting *light = &rs->light;
-    int first_attr = light->on ? PV_QUAT : PV_COLOR;
-    int early_ds = rs->early_ds;
+    tri tr;
+    tr.v[0] = v0, tr.v[1] = v1, tr.v[2] = v2;
+    tr.first_attr = rs->light.on ? PV_QUAT : PV_COLOR;
+    tr.drwx = tr.drwy = 0;
 
     /* For the level of detail: how the texture coordinate attributes (still divided by
      * w) and 1/w change from one pixel to the next, across and down */
-    float dax[PV_COUNT], day[PV_COUNT], drwx = 0, drwy = 0;
     if (rs->need_lod) {
         float l0x = -(float)(y2 - y1) * 16 * inv_area, l0y = (float)(x2 - x1) * 16 * inv_area;
         float l1x = -(float)(y0 - y2) * 16 * inv_area, l1y = (float)(x0 - x2) * 16 * inv_area;
         float l2x = -l0x - l1x, l2y = -l0y - l1y;
         for (int k = PV_TC0; k < PV_COUNT; k++) {
-            dax[k] = l0x * v0->a[k] + l1x * v1->a[k] + l2x * v2->a[k];
-            day[k] = l0y * v0->a[k] + l1y * v1->a[k] + l2y * v2->a[k];
+            tr.dax[k] = l0x * v0->a[k] + l1x * v1->a[k] + l2x * v2->a[k];
+            tr.day[k] = l0y * v0->a[k] + l1y * v1->a[k] + l2y * v2->a[k];
         }
-        drwx = l0x * v0->rw + l1x * v1->rw + l2x * v2->rw;
-        drwy = l0y * v0->rw + l1y * v1->rw + l2y * v2->rw;
+        tr.drwx = l0x * v0->rw + l1x * v1->rw + l2x * v2->rw;
+        tr.drwy = l0y * v0->rw + l1y * v1->rw + l2y * v2->rw;
     }
 
     for (int py = by0; py <= by1; py++) {
@@ -1005,7 +1156,8 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
         s64 e1 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2) + bias1;
         s64 e2 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0) + bias2;
         s64 d0 = (y2 - y1) * 16, d1 = (y0 - y2) * 16, d2 = (y1 - y0) * 16;
-        int entered = 0;
+        int entered = 0, n = 0;
+        u32 ty = t->h - 1 - (u32)py;
         for (int px = bx0; px <= bx1; px++, e0 -= d0, e1 -= d1, e2 -= d2) {
             if ((e0 | e1 | e2) < 0) {
                 if (entered) break;   /* a triangle is convex: once left, the row is done */
@@ -1018,75 +1170,19 @@ static void raster(const rstate *rs, const wv *v0, const wv *v1, const wv *v2, i
             float rw = l0 * v0->rw + l1 * v1->rw + l2 * v2->rw;
             if (rw == 0) continue;
             float w = 1.0f / rw;
-            float at[PV_COUNT];
-            for (int k = first_attr; k < PV_COUNT; k++)
-                at[k] = (l0 * v0->a[k] + l1 * v1->a[k] + l2 * v2->a[k]) * w;
             float depth;
             if (wbuf) depth = (l0 * v0->a[PV_POS + 2] + l1 * v1->a[PV_POS + 2] + l2 * v2->a[PV_POS + 2]) * w * dscale + doff;
             else depth = l0 * v0->depth + l1 * v1->depth + l2 * v2->depth;
-            u32 off = tile_off((u32)px, t->h - 1 - (u32)py, t->w);
-            if (early_ds && (!depth_stencil(&rs->fb, t, off, depth) || !rs->color_on)) continue;
-
-            sources src;
-            for (int k = 0; k < 4; k++) src.primary[k] = to_u8(at[PV_COLOR + k]);
-            memset(src.tex, 0, sizeof src.tex);
-            float atx[PV_COUNT], aty[PV_COUNT];
-            if (rs->need_lod) {   /* the attributes one pixel right and one pixel down */
-                float wx = 1.0f / (rw + drwx), wy = 1.0f / (rw + drwy);
-                for (int k = PV_TC0; k < PV_COUNT; k++) {
-                    float a = at[k] * rw;
-                    atx[k] = (a + dax[k]) * wx;
-                    aty[k] = (a + day[k]) * wy;
-                }
+            u32 off = tile_off((u32)px, ty, t->w);
+            if (early_ds && (!depth_stencil(&rs->fb, t, off, depth) || !color_on)) continue;
+            sc->px[n] = px, sc->off[n] = off, sc->depth[n] = depth;
+            sc->l0[n] = l0, sc->l1[n] = l1, sc->l2[n] = l2, sc->rw[n] = rw, sc->w[n] = w;
+            if (++n == BATCH) {
+                shade(rs, sc, &tr, py, n);
+                n = 0;
             }
-            for (int u = 0; u < 3; u++) {
-                if (!have[u]) continue;
-                const texunit *x = &tex[u];
-                if (x->shadow) {
-                    shadow_sample(x, at, rs->shadow_persp, rs->shadow_bias, src.tex[u]);
-                    continue;
-                }
-                float tu, tv, lod = 0;
-                int face = tex_coord(x, u, texcfg, at, -1, &tu, &tv);
-                if (x->need_lod) {
-                    float ux, vx, uy, vy;
-                    tex_coord(x, u, texcfg, atx, face, &ux, &vx);
-                    tex_coord(x, u, texcfg, aty, face, &uy, &vy);
-                    float W = (float)x->lv[0][0].w, H = (float)x->lv[0][0].h;
-                    float dux = (ux - tu) * W, dvx = (vx - tv) * H, duy = (uy - tu) * W, dvy = (vy - tv) * H;
-                    float rho2 = fmaxf(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
-                    lod = (rho2 > 0 ? 0.5f * log2f(rho2) : -100.0f) + x->bias;
-                }
-                sample(x, face, tu, tv, lod, src.tex[u]);
-            }
-            if (rs->proc.on) {
-                static const int pc[3] = {PV_TC0, PV_TC1, PV_TC2};
-                int k = pc[rs->proc.coord];
-                float lod = 0;
-                if (pica_proctex_needs_lod(&rs->proc))
-                    lod = pica_proctex_lod(&rs->proc, at[k], at[k + 1], atx[k], atx[k + 1], aty[k], aty[k + 1]);
-                pica_proctex_sample(&rs->proc, at[k], at[k + 1], lod, src.tex[3]);
-            }
-            if (light->on) {
-                pica_light_fragment(light, &at[PV_QUAT], &at[PV_VIEW], (const u8 (*)[4])src.tex, src.frag_pri, src.frag_sec);
-            } else {
-                memset(src.frag_pri, 0, 4);
-                memset(src.frag_sec, 0, 4);
-            }
-            u8 col[4];
-            combiners(&rs->comb, &src, col);
-            if (rs->shadow_mode) {
-                shadow_fragment(t, rs->pen_l, rs->pen_h, (u32)px, (u32)py, depth, col[1]);
-                continue;
-            }
-            if (rs->fog) {
-                float f = fog_factor(rs, depth);
-                for (int k = 0; k < 3; k++)
-                    col[k] = (u8)lrintf((float)col[k] * f + (float)rs->fog_col[k] * (1.0f - f));
-            }
-            if (early_ds) color_out(&rs->fb, t, off, col);
-            else fragment(&rs->fb, t, off, depth, col);
         }
+        if (n) shade(rs, sc, &tr, py, n);
     }
 }
 
@@ -1200,6 +1296,7 @@ struct pica_jobs {
     int shot_ok[2][2];
     u32 shot_mark[2];
     u32 presents;
+    shade_ctx *shade[PICA_MAX_THREADS + 1];   /* each thread's scratch memory, by part */
 };
 
 static void job_run(void *ctx, unsigned slot, int part, int parts) {
@@ -1210,10 +1307,13 @@ static void job_run(void *ctx, unsigned slot, int part, int parts) {
         parts = 1;
     }
     switch (j->kind) {
-    case JOB_DRAW:
+    case JOB_DRAW: {
+        shade_ctx *sc = p->jobs->shade[part];
+        if (!sc && !(sc = p->jobs->shade[part] = calloc(1, sizeof *sc))) return;
         for (u32 i = 0; i < j->ntris; i++)
-            raster(&j->rs, &j->tris[i * 3], &j->tris[i * 3 + 1], &j->tris[i * 3 + 2], part, parts);
+            raster(&j->rs, sc, &j->tris[i * 3], &j->tris[i * 3 + 1], &j->tris[i * 3 + 2], part, parts);
         return;
+    }
     case JOB_XFER:
         pica_xfer_part(&j->u.xfer, part, parts);
         return;
@@ -1557,6 +1657,7 @@ void pica_jobs_free(n3ds_pica *p) {
     stream_free(q->stream);
     for (int i = 0; i < JOB_RING; i++) free(q->slot[i].tris);
     for (int i = 0; i < 4; i++) free(q->shot[i / 2][i % 2]);
+    for (int i = 0; i <= PICA_MAX_THREADS; i++) free(q->shade[i]);
     free(q->slot);
     free(q);
     p->jobs = NULL;
