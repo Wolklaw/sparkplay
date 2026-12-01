@@ -57,7 +57,7 @@ static void hook_bkpt(void *user, arm11 *cpu, u32 addr) {
 }
 
 n3ds *n3ds_create(n3ds_read_fn read, void *user, u64 file_size, char *err, size_t errlen,
-                  s64 unix_ms_now) {
+                  s64 local_ms_now) {
     n3ds *s = calloc(1, sizeof *s);
     if (!s) {
         snprintf(err, errlen, "Out of memory.");
@@ -65,7 +65,7 @@ n3ds *n3ds_create(n3ds_read_fn read, void *user, u64 file_size, char *err, size_
     }
     s->read = read;
     s->read_user = user;
-    s->unix_ms_base = unix_ms_now;
+    s->local_ms_base = local_ms_now;
     s->insn_ticks = 1;
     s->cur = -1;
     s->cfg.language = 1;   /* English, Americas, United States until the frontend says */

@@ -27,6 +27,20 @@ static int read_file(void *user, u64 off, void *buf, u32 len) {
 
 static n3ds *g_s;
 
+/* The local wall clock as milliseconds since 1970-01-01 00:00, without timegm or
+ * tm_gmtoff (Windows has neither): days from the civil date, then the time of day. */
+static s64 local_ms(void) {
+    time_t now = time(NULL);
+    struct tm *lt = localtime(&now);
+    if (!lt) return (s64)now * 1000;
+    s64 y = lt->tm_year + 1900, m = lt->tm_mon + 1, d = lt->tm_mday;
+    y -= m <= 2;
+    s64 era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+    s64 doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    s64 days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    return ((days * 24 + lt->tm_hour) * 60 + lt->tm_min) * 60000 + (s64)lt->tm_sec * 1000;
+}
+
 /* ───────────── a small PNG writer (stored deflate blocks, no compression) ───────────── */
 
 static u32 crc_table[256];
@@ -193,7 +207,7 @@ int main(int argc, char **argv) {
     u64 size = (u64)ftello(f);
 
     char err[256];
-    n3ds *s = n3ds_create(read_file, f, size, err, sizeof err, (s64)time(NULL) * 1000);
+    n3ds *s = n3ds_create(read_file, f, size, err, sizeof err, local_ms());
     if (!s) {
         printf("error: %s\n", err);
         fclose(f);

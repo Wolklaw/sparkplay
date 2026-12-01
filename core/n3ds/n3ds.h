@@ -248,7 +248,7 @@ struct n3ds {
     u32 insn_ticks;               /* system ticks per instruction */
     u64 frame_end;
     u64 frames;
-    s64 unix_ms_base;             /* host clock at start, for the shared page's time */
+    s64 local_ms_base;            /* local wall clock at start, for the shared page's time */
 
     int halted;                   /* the game ended, crashed or hit something missing */
     char halt_reason[256];
@@ -274,9 +274,11 @@ struct n3ds {
 
 /* ───────────── public ───────────── */
 /* Loads the game (the image stays open through read/user) and starts its main thread.
+ * local_ms_now is the user's wall clock (their time zone) as milliseconds since
+ * 1970-01-01 00:00, like a 3DS clock set to local time.
  * Returns NULL with err filled if the image can't be used. */
 n3ds *n3ds_create(n3ds_read_fn read, void *user, u64 file_size, char *err, size_t errlen,
-                  s64 unix_ms_now);
+                  s64 local_ms_now);
 void n3ds_destroy(n3ds *s);
 void n3ds_run_frame(n3ds *s);
 

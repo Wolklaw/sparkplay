@@ -281,15 +281,16 @@ void mem_query(n3ds *s, u32 addr, u32 out[5]) {
 }
 
 /* Shared page clock: milliseconds since 1900-01-01, from the host clock at start plus the
- * console's own time since. Two copies, the counter says which is current. */
+ * console's own time since. Two 0x20-byte copies at 0x20 and 0x40; the counter at 0 says
+ * which one is current. */
 void mem_update_shared(n3ds *s) {
     const s64 unix_to_1900_ms = 2208988800ll * 1000;
     u64 now = n3ds_now(s);
-    u64 ms = (u64)(s->unix_ms_base + unix_to_1900_ms) + now / (N3DS_TICK_HZ / 1000);
+    u64 ms = (u64)(s->local_ms_base + unix_to_1900_ms) + now / (N3DS_TICK_HZ / 1000);
     u32 counter;
     memcpy(&counter, s->shared, 4);
     counter++;
-    u8 *dt = s->shared + ((counter & 1) ? 0x48 : 0x20);
+    u8 *dt = s->shared + ((counter & 1) ? 0x40 : 0x20);
     w64(dt + 0x00, ms);
     w64(dt + 0x08, now);
     w64(dt + 0x10, N3DS_TICK_HZ);    /* ticks per second */
