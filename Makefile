@@ -63,7 +63,13 @@ build/n3ds_info: tests/n3ds/n3ds_info.c $(N3DS_SRC) $(wildcard core/n3ds/*.h)
 	@mkdir -p build
 	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/n3ds_info.c $(N3DS_SRC) -lm
 
+# Runs a 3DS game with no screen and prints the kernel's log: build/n3ds_boot game.3ds [frames]
+n3ds-boot: build/n3ds_boot
+build/n3ds_boot: tests/n3ds/n3ds_boot.c $(N3DS_SRC) $(wildcard core/n3ds/*.h)
+	@mkdir -p build
+	$(CC) $(N3DS_CFLAGS) -o $@ tests/n3ds/n3ds_boot.c $(N3DS_SRC) -lm
+
 clean:
 	rm -rf build
 
-.PHONY: all clean n3ds-shim n3ds-info
+.PHONY: all clean n3ds-shim n3ds-info n3ds-boot

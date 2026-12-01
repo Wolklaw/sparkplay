@@ -1225,10 +1225,12 @@ void arm11_reset(arm11 *c, u32 entry, int thumb) {
 }
 
 s64 arm11_run(arm11 *c, s64 n) {
-    s64 done = 0;
+    if (n <= 0) return 0;
+    u64 start = c->ticks, end = start + (u64)n;
     c->stop = 0;
     vfp_host_enter(c);
-    while (done < n && !c->stop) {
+    /* ticks counts as it goes, so a hook can read the time mid-run */
+    while (c->ticks < end && !c->stop) {
         u32 pc = c->pc;
         c->branched = 0;
         if (c->cpsr & PSR_T) {
@@ -1245,9 +1247,8 @@ s64 arm11_run(arm11 *c, s64 n) {
             else if (cond == 0xE || cond_ok(c->cpsr, cond))
                 arm_table[((op >> 16) & 0xFF0) | ((op >> 4) & 15)](c, op);
         }
-        done++;
+        c->ticks++;
     }
     vfp_host_leave(c);
-    c->ticks += (u64)done;
-    return done;
+    return (s64)(c->ticks - start);
 }

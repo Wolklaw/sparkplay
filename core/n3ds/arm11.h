@@ -69,7 +69,7 @@ struct arm11 {
     arm11_hooks hooks;
     void *user;
 
-    u64 ticks;        /* instructions executed since reset */
+    u64 ticks;        /* instructions executed (kept current while running, for hooks) */
     int stop;         /* set by a hook to leave arm11_run early (e.g. the thread waits) */
 
     /* the host's floating point state, kept while the guest's is loaded (see vfp.c) */
