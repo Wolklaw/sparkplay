@@ -582,3 +582,141 @@ void mem_free(n3ds *s) {
     free(s->shared);
     free(s->tls);
 }
+
+/* ───────────── save states ─────────────
+ *
+ * Every page table entry points into one of the host buffers below, so it is saved as
+ * (buffer, offset). The buffers themselves go page by page, all-zero pages left out. */
+#define STATE_REGIONS 6
+
+static u8 *region_base(n3ds *s, int r, u32 *size) {
+    switch (r) {
+    case 1: *size = N3DS_FCRAM_SIZE; return s->fcram;
+    case 2: *size = N3DS_VRAM_SIZE; return s->vram;
+    case 3: *size = N3DS_DSP_SIZE; return s->dsp;
+    case 4: *size = PAGE; return s->config;
+    case 5: *size = PAGE; return s->shared;
+    case 6: *size = N3DS_MAX_THREADS * N3DS_TLS_SIZE; return s->tls;
+    default: *size = 0; return NULL;
+    }
+}
+
+/* The buffer host points into (1..STATE_REGIONS) and the offset; 0 = none of them */
+static int region_of(n3ds *s, const u8 *h, u32 *off) {
+    for (int r = 1; r <= STATE_REGIONS; r++) {
+        u32 size;
+        const u8 *b = region_base(s, r, &size);
+        if (h >= b && h < b + size) {
+            *off = (u32)(h - b);
+            return r;
+        }
+    }
+    return 0;
+}
+
+static int page_zero(const u8 *p) {
+    u64 acc = 0, v;
+    for (u32 i = 0; i < PAGE; i += 8) {
+        memcpy(&v, p + i, 8);
+        acc |= v;
+    }
+    return acc == 0;
+}
+
+typedef struct { u32 vp, count; u8 state, perm, region, pad; u32 off; } pt_run;
+
+void mem_state_save(n3ds *s, n3ds_sw *w) {
+    u32 v[5] = {s->app_pages, s->sys_next, s->app_used, s->linear_base, s->kernel_version};
+    sw_put(w, v, sizeof v);
+    pt_run run = {0, 0, 0, 0, 0, 0, 0};
+    for (u32 vp = 0; vp <= ARM_PAGES; vp++) {
+        pt_run cur = {vp, 1, 0, 0, 0, 0, 0};
+        if (vp < ARM_PAGES) {
+            cur.state = s->page_state[vp], cur.perm = s->page_perm[vp];
+            if (s->pt[vp] && !(cur.region = (u8)region_of(s, s->pt[vp], &cur.off))) w->err = 1;
+        }
+        if (run.count && vp < ARM_PAGES && cur.state == run.state && cur.perm == run.perm &&
+            cur.region == run.region && (!cur.region || cur.off == run.off + run.count * PAGE)) {
+            run.count++;
+            continue;
+        }
+        if (run.count && (run.region || run.state || run.perm)) sw_put(w, &run, sizeof run);
+        run = cur;
+    }
+    run.count = 0;
+    sw_put(w, &run, sizeof run);
+    sw_put(w, s->fcram_used, FCRAM_PAGES);
+    for (int r = 1; r <= STATE_REGIONS; r++) {
+        u32 size;
+        const u8 *b = region_base(s, r, &size);
+        u32 pages = size / PAGE;
+        for (u32 i = 0; i < pages;) {
+            if (page_zero(b + i * PAGE)) {
+                i++;
+                continue;
+            }
+            u32 n = 1;
+            while (i + n < pages && !page_zero(b + (i + n) * PAGE)) n++;
+            u32 hdr[2] = {i, n};
+            sw_put(w, hdr, sizeof hdr);
+            sw_put(w, b + i * PAGE, (size_t)n * PAGE);
+            i += n;
+        }
+        u32 end[2] = {0, 0};
+        sw_put(w, end, sizeof end);
+    }
+}
+
+/* The guards must be lifted (mem_guard_drain) and the JIT's code pages cleared first */
+void mem_state_load(n3ds *s, n3ds_sr *r) {
+    u32 v[5];
+    sr_take(r, v, sizeof v);
+    if (v[0] > FCRAM_PAGES || v[1] > FCRAM_PAGES || (v[3] != N3DS_LINEAR_OLD && v[3] != N3DS_LINEAR_NEW))
+        r->err = 1;
+    if (r->err) return;
+    s->app_pages = v[0], s->sys_next = v[1], s->app_used = v[2], s->linear_base = v[3];
+    s->kernel_version = v[4];
+    for (u32 vp = 0; vp < ARM_PAGES; vp++)
+        if (s->pt[vp]) mem_set_page(s, vp, NULL);
+    memset(s->page_state, 0, ARM_PAGES);
+    memset(s->page_perm, 0, ARM_PAGES);
+    for (u32 next = 0;;) {
+        pt_run run;
+        sr_take(r, &run, sizeof run);
+        if (r->err || !run.count) break;
+        u32 size = 0;
+        u8 *b = region_base(s, run.region, &size);
+        if (run.vp < next || run.count > ARM_PAGES - run.vp || run.region > STATE_REGIONS ||
+            run.state > MS_LOCKED || (b && (run.off > size || run.count > (size - run.off) / PAGE))) {
+            r->err = 1;
+            break;
+        }
+        for (u32 i = 0; i < run.count; i++) {
+            u32 vp = run.vp + i;
+            mem_set_page(s, vp, b ? b + run.off + i * PAGE : NULL);
+            s->page_state[vp] = run.state;
+            s->page_perm[vp] = run.perm;
+        }
+        next = run.vp + run.count;
+    }
+    sr_take(r, s->fcram_used, FCRAM_PAGES);
+    for (int k = 1; k <= STATE_REGIONS && !r->err; k++) {
+        u32 size;
+        u8 *b = region_base(s, k, &size);
+        u32 pages = size / PAGE, next = 0, hdr[2];
+        for (;;) {
+            sr_take(r, hdr, sizeof hdr);
+            u32 end = hdr[1] ? hdr[0] : pages;
+            if (r->err || end < next || end > pages || hdr[1] > pages - end) {
+                r->err = 1;
+                break;
+            }
+            for (u32 i = next; i < end; i++)   /* pages the state has as zeros */
+                if (!page_zero(b + i * PAGE)) memset(b + i * PAGE, 0, PAGE);
+            if (!hdr[1]) break;
+            sr_take(r, b + end * PAGE, (size_t)hdr[1] * PAGE);
+            next = end + hdr[1];
+        }
+    }
+    for (u32 vp = 0; vp < ARM_PAGES; vp++) view_page(s, vp);
+}

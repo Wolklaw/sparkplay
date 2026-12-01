@@ -21,6 +21,8 @@ struct s3_core {
     int verbose;
     u8 *blob;                     /* a save blob taken from the core, not yet handed out */
     u32 blob_size;
+    void *state;                  /* a save state made by s3_state_get(NULL), not yet copied out */
+    size_t state_size;
     u8 rgb[S3_TOP_W * S3_H * 3];
     u32 screen[2][S3_TOP_W * S3_H];
     char product[17], name[9];
@@ -151,6 +153,7 @@ S3_API void s3_close(s3_core *c) {
     free(c->font);
     for (int i = 0; i < c->nsys; i++) free(c->sys[i].data);
     n3ds_save_free(c->blob);
+    n3ds_state_free(c->state);
     free(c);
 }
 
@@ -244,6 +247,37 @@ S3_API size_t s3_audio(s3_core *c, int16_t *out, size_t max_frames) { return n3d
 
 S3_API const char *s3_halt_reason(s3_core *c) { return c->s->halted ? c->s->halt_reason : NULL; }
 
+/* ── save states ── */
+
+S3_API size_t s3_state_get(s3_core *c, uint8_t *out, size_t cap) {
+    if (!c->state) {
+        c->state = n3ds_state_get(c->s, &c->state_size);
+        if (!c->state) return 0;
+    }
+    size_t n = c->state_size;
+    if (out && cap >= n) {
+        memcpy(out, c->state, n);
+        n3ds_state_free(c->state);
+        c->state = NULL;
+    }
+    return n;
+}
+
+S3_API int s3_state_load(s3_core *c, const void *data, size_t size) {
+    n3ds_state_free(c->state);   /* made before this load: no longer the console's */
+    c->state = NULL;
+    n3ds_save_free(c->blob);     /* the same for a save blob taken out and not handed over */
+    c->blob = NULL;
+    /* The checks before anything changes catch all damage a state from this build can
+     * have; for the rest, the console as it was is kept to go back to. */
+    size_t now_n = 0;
+    void *now = n3ds_state_get(c->s, &now_n);
+    int rc = n3ds_state_load(c->s, data, size, 0);
+    if (rc == -2 && now) rc = n3ds_state_load(c->s, now, now_n, 1) ? -2 : -1;
+    n3ds_state_free(now);
+    return rc;
+}
+
 S3_API int s3_reset(s3_core *c, char *err, int errlen) {
     u32 n = 0;
     void *blob = c->blob;
@@ -257,6 +291,8 @@ S3_API int s3_reset(s3_core *c, char *err, int errlen) {
         return -1;
     }
     n3ds_destroy(old);
+    n3ds_state_free(c->state);
+    c->state = NULL;
     if (blob) n3ds_save_set(c->s, blob, n);
     n3ds_save_free(blob);
     return 0;

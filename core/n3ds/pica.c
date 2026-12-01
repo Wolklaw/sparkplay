@@ -605,3 +605,52 @@ void pica_run_list(n3ds *s, u32 va, u32 size) {
     run_list(s, va, size, 1);
     pica_flush(s);   /* immediate-mode triangles still waiting */
 }
+
+/* ───────────── save states ─────────────
+ * Everything up to the batch is the GPU as the game sees it; the decoded shader programs
+ * in it are made again from code and desc on load rather than trusted from the file. */
+#define PICA_STATE_BYTES offsetof(n3ds_pica, batch)
+
+void pica_state_save(n3ds *s, n3ds_sw *w) {
+    /* The decoded shaders follow from code and desc (loading decodes them again), and
+     * their structures have padding the host's stack filled: written as zeros */
+    n3ds_pica *out = malloc(sizeof *out);
+    if (!out) {
+        w->err = 1;
+        return;
+    }
+    memcpy(out, s->pica, PICA_STATE_BYTES);
+    memset(out->vs.prog, 0, sizeof out->vs.prog);
+    memset(out->vs.sdesc, 0, sizeof out->vs.sdesc);
+    memset(out->gs.prog, 0, sizeof out->gs.prog);
+    memset(out->gs.sdesc, 0, sizeof out->gs.sdesc);
+    sw_put(w, out, PICA_STATE_BYTES);
+    free(out);
+    pica_shots_save(s, w);
+}
+
+static int shader_sane(const pica_shader *sh) { return sh->fn >= 0 && sh->fn < 4; }
+
+void pica_state_load(n3ds *s, n3ds_sr *r) {
+    n3ds_pica *p = s->pica;
+    const u8 *d = sr_get(r, PICA_STATE_BYTES);
+    if (!d) return;
+    n3ds_pica *in = malloc(sizeof *in);
+    if (!in) {
+        r->err = 1;
+        return;
+    }
+    memcpy(in, d, PICA_STATE_BYTES);
+    if (in->attr_n < 0 || in->attr_n >= 3 || in->imm_attr < 0 || in->imm_attr >= 16 ||
+        in->nstrip < 0 || in->nstrip > 2 || in->gs_n >= 16 || !shader_sane(&in->vs) ||
+        !shader_sane(&in->gs))
+        r->err = 1;
+    else
+        memcpy(p, in, PICA_STATE_BYTES);
+    free(in);
+    if (r->err) return;
+    pica_shader_decode_all(&p->vs);
+    pica_shader_decode_all(&p->gs);
+    if (!++p->light_gen) p->light_gen = 1;   /* the jobs' copies of the tables are stale */
+    pica_shots_load(s, r);
+}

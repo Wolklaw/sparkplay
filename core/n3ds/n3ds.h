@@ -417,6 +417,16 @@ void n3ds_save_free(void *blob);
 /* Audio: up to max_frames stereo samples (left, right) mixed since the last call, at
  * N3DS_AUDIO_RATE. Returns how many were written. */
 size_t n3ds_audio(n3ds *s, s16 *out, size_t max_frames);
+/* Save states: the whole console between two frames as one blob (free it with
+ * n3ds_state_free; NULL if out of memory). n3ds_state_load puts one back into a core
+ * made from the same game, at any point between frames. It returns 0; -1 if the blob
+ * isn't a state of this game from this version of the core (nothing changed then); or
+ * -2 if it was damaged in a way only found while loading (the core halts). With
+ * keep_clock 0 the game's wall clock goes on from where it is now, rather than jumping
+ * back to when the state was made. */
+void *n3ds_state_get(n3ds *s, size_t *size);
+void n3ds_state_free(void *blob);
+int n3ds_state_load(n3ds *s, const void *data, size_t size, int keep_clock);
 
 /* ───────────── internal ───────────── */
 void n3ds_log(n3ds *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -532,6 +542,24 @@ u8 *mem_cpu_fault(n3ds *s, u32 va, int write);   /* the CPU hit a hole: host byt
 u8 *mem_host_gpu(n3ds *s, u32 va, u32 len);      /* mem_host without the guards (GPU jobs) */
 const u8 *mem_host_ro(n3ds *s, u32 va, u32 len); /* mem_host for reading only */
 const u8 *mem_phys_ro(n3ds *s, u32 pa, u32 len); /* mem_phys for reading, after the GPU's writes */
+
+/* Save states (state.c): pieces write to a growing buffer and read from a bounded one.
+ * A short read or a value out of range sets err; the reader then returns zeros. */
+typedef struct { u8 *p; size_t n, cap; int err; } n3ds_sw;
+typedef struct { const u8 *p; size_t n, at; int err; } n3ds_sr;
+void sw_put(n3ds_sw *w, const void *data, size_t n);
+static inline void sw_u32(n3ds_sw *w, u32 v) { sw_put(w, &v, 4); }
+const u8 *sr_get(n3ds_sr *r, size_t n);    /* n bytes, or NULL (err set) past the end */
+void sr_take(n3ds_sr *r, void *out, size_t n);   /* copies, or zeros past the end */
+u32 sr_u32(n3ds_sr *r);
+void mem_state_save(n3ds *s, n3ds_sw *w);
+void mem_state_load(n3ds *s, n3ds_sr *r);
+void fs_state_save(n3ds *s, n3ds_sw *w);
+void fs_state_load(n3ds *s, n3ds_sr *r);
+void ro_state_save(n3ds *s, n3ds_sw *w);
+void ro_state_load(n3ds *s, n3ds_sr *r);
+void pica_state_save(n3ds *s, n3ds_sw *w);
+void pica_state_load(n3ds *s, n3ds_sr *r);
 
 /* Copies between the game's memory and the host, page by page; returns bytes copied
  * (short if the game's buffer runs into unmapped memory) */

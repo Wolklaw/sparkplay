@@ -660,7 +660,8 @@ void fs_file_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
         if (off < size) {
             if (want > size - off) want = (u32)(size - off);
             if (d[0] == SES_SYS) {
-                done = d[1] < (u32)s->fs.nsys ? mem_copy_out(s, va, s->fs.sys[d[1]].data + off, want) : 0;
+                if (d[1] < (u32)s->fs.nsys && off + want <= s->fs.sys[d[1]].size)   /* a state may */
+                    done = mem_copy_out(s, va, s->fs.sys[d[1]].data + off, want);  /* lie */
             } else if (rom) {
                 static u8 chunk[0x10000];
                 u64 base = (u64)d[2] << 32 | d[1];
@@ -918,4 +919,90 @@ int n3ds_save_set(n3ds *s, const void *data, u32 size) {
 bad:
     stores_free(s);
     return -1;
+}
+
+/* ───────────── save states ─────────────
+ * The stores node by node (empty slots too: open files name their node by index) and the
+ * open archives. The system data titles stay as the frontend gave them. */
+void fs_state_save(n3ds *s, n3ds_sw *w) {
+    sw_u32(w, (u32)s->fs.nstores);
+    for (int i = 0; i < s->fs.nstores; i++) {
+        n3ds_fs_store *st = &s->fs.stores[i];
+        u32 h[9] = {st->kind, st->key, (u32)st->exists, st->fmt_size, st->fmt_dirs,
+                    st->fmt_files, st->fmt_dup, (u32)st->dirty, (u32)st->count};
+        sw_put(w, h, sizeof h);
+        for (int j = 0; j < st->count; j++) {
+            n3ds_fs_node *n = &st->nodes[j];
+            u32 len = (u32)strlen(n->path);
+            u32 nh[3] = {len, n->is_dir, n->size};
+            sw_put(w, nh, sizeof nh);
+            sw_put(w, n->path, len);
+            if (n->size) sw_put(w, n->data, n->size);
+        }
+    }
+    sw_put(w, s->fs.arch, sizeof s->fs.arch);
+}
+
+void fs_state_load(n3ds *s, n3ds_sr *r) {
+    n3ds_fs_store tmp[8];
+    memset(tmp, 0, sizeof tmp);
+    u32 nstores = sr_u32(r);
+    if (nstores > 8) r->err = 1;
+    int made = 0;
+    for (; made < (int)nstores && !r->err; made++) {
+        n3ds_fs_store *st = &tmp[made];
+        u32 h[9];
+        sr_take(r, h, sizeof h);
+        if (r->err || h[8] > 4096) {
+            r->err = 1;
+            break;
+        }
+        st->kind = h[0], st->key = h[1], st->exists = (int)h[2], st->fmt_size = h[3];
+        st->fmt_dirs = h[4], st->fmt_files = h[5], st->fmt_dup = h[6], st->dirty = (int)h[7];
+        if (h[8] && !(st->nodes = calloc(h[8], sizeof *st->nodes))) {
+            r->err = 1;
+            break;
+        }
+        st->count = (int)h[8];
+        for (int j = 0; j < st->count && !r->err; j++) {
+            n3ds_fs_node *n = &st->nodes[j];
+            u32 nh[3];
+            sr_take(r, nh, sizeof nh);
+            if (r->err || nh[0] >= sizeof n->path || nh[2] > 0x40000000u ||
+                (!nh[0] && (nh[1] || nh[2]))) {
+                r->err = 1;
+                break;
+            }
+            sr_take(r, n->path, nh[0]);
+            if (nh[0] && n->path[0] != '/') {   /* names are found after the last '/' */
+                r->err = 1;
+                break;
+            }
+            n->is_dir = (u8)nh[1];
+            if (nh[2]) {
+                const u8 *d = sr_get(r, nh[2]);
+                if (!d || node_resize(n, nh[2])) {
+                    r->err = 1;
+                    break;
+                }
+                memcpy(n->data, d, nh[2]);
+            }
+        }
+    }
+    __typeof__(s->fs.arch) arch;
+    sr_take(r, arch, sizeof arch);
+    for (int i = 0; i < 32 && !r->err; i++)
+        if (arch[i].used && (arch[i].store >= (s16)nstores || arch[i].store < -1 - s->fs.nsys))
+            r->err = 1;
+    if (r->err) {
+        for (int i = 0; i < 8; i++) {   /* the one it stopped in is half made */
+            for (int j = 0; j < tmp[i].count; j++) free(tmp[i].nodes[j].data);
+            free(tmp[i].nodes);
+        }
+        return;
+    }
+    stores_free(s);
+    memcpy(s->fs.stores, tmp, sizeof tmp);
+    s->fs.nstores = (int)nstores;
+    memcpy(s->fs.arch, arch, sizeof arch);
 }

@@ -35,4 +35,10 @@ void aac_reset(aac_dec *d);        /* a new stream: forget the previous frame's 
 int aac_decode_adts(aac_dec *d, const u8 *data, u32 len, s16 *left, s16 *right, u32 max,
                     aac_info *info);
 
+/* Save states: the decoder's state between frames in aac_state_size() bytes.
+ * aac_state_load returns -1 (nothing changed) if the bytes can't be a decoder's. */
+size_t aac_state_size(void);
+void aac_state_save(const aac_dec *d, u8 *out);
+int aac_state_load(aac_dec *d, const u8 *in);
+
 #endif

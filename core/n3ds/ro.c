@@ -176,7 +176,7 @@ static void read_syms(n3ds *s, n3ds_ro_mod *m) {
     u32 at = hdr(s, m, H_NEXP), n = hdr(s, m, H_NEXP + 4);
     if (!n || n > 0x10000) return;
     m->syms = calloc(n, sizeof *m->syms);
-    m->strs = malloc((size_t)n * 128);
+    m->strs = calloc(n, 128); /* whole slots go into save states: no stale bytes */
     if (!m->syms || !m->strs) {
         forget_syms(m);
         return;
@@ -556,4 +556,61 @@ void ro_service(n3ds *s, n3ds_obj *ses, u32 *cmd) {
 void ro_free(n3ds *s) {
     for (int i = 0; i < s->ro.count; i++) forget_syms(&s->ro.mods[i]);
     s->ro.count = 0;
+}
+
+/* ───────────── save states ───────────── */
+void ro_state_save(n3ds *s, n3ds_sw *w) {
+    sw_u32(w, (u32)s->ro.count);
+    for (int i = 0; i < s->ro.count; i++) {
+        const n3ds_ro_mod *m = &s->ro.mods[i];
+        u32 h[14] = {m->va, m->buf, m->size, m->nseg, m->linked, (u32)m->nsyms};
+        memcpy(h + 6, m->seg_off, sizeof m->seg_off);
+        sw_put(w, h, sizeof h);
+        sw_put(w, m->name, sizeof m->name);
+        if (!m->nsyms) continue;
+        sw_put(w, m->strs, (size_t)m->nsyms * 128);
+        for (int k = 0; k < m->nsyms; k++) {
+            u32 e[2] = {(u32)((m->syms[k].name - m->strs) / 128), m->syms[k].addr};
+            sw_put(w, e, sizeof e);
+        }
+    }
+}
+
+void ro_state_load(n3ds *s, n3ds_sr *r) {
+    ro_free(s);
+    u32 count = sr_u32(r);
+    if (count > N3DS_RO_MAX) r->err = 1;
+    for (u32 i = 0; i < count && !r->err; i++) {
+        n3ds_ro_mod *m = &s->ro.mods[i];
+        u32 h[14];
+        sr_take(r, h, sizeof h);
+        if (r->err || h[3] > 8 || h[5] > 0x10000) {
+            r->err = 1;
+            break;
+        }
+        memset(m, 0, sizeof *m);
+        s->ro.count = (int)i + 1;
+        m->va = h[0], m->buf = h[1], m->size = h[2], m->nseg = (u8)h[3], m->linked = (u8)h[4];
+        memcpy(m->seg_off, h + 6, sizeof m->seg_off);
+        sr_take(r, m->name, sizeof m->name);
+        m->name[sizeof m->name - 1] = 0;
+        u32 n = h[5];
+        if (!n) continue;
+        m->syms = calloc(n, sizeof *m->syms);
+        m->strs = malloc((size_t)n * 128);
+        if (!m->syms || !m->strs) {
+            r->err = 1;
+            break;
+        }
+        sr_take(r, m->strs, (size_t)n * 128);
+        for (u32 k = 0; k < n; k++) m->strs[k * 128 + 127] = 0;
+        for (u32 k = 0; k < n && !r->err; k++) {
+            u32 e[2];
+            sr_take(r, e, sizeof e);
+            if (e[0] >= n) r->err = 1;
+            m->syms[k].name = m->strs + (size_t)(e[0] < n ? e[0] : 0) * 128;
+            m->syms[k].addr = e[1];
+        }
+        m->nsyms = (int)n;
+    }
 }

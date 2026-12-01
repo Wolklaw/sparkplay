@@ -36,6 +36,8 @@ ARROWS = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}
 HELP = [
     "ESC / P    PAUSE",
     "TAB        FAST FORWARD (HOLD)",
+    "F1-F4      LOAD STATE 1-4",
+    "SHIFT+F1-4 SAVE STATE 1-4",
     "F9         SWAP SCREENS",
     "F10        SCREEN LAYOUT",
     "F11        FULL SCREEN",
@@ -272,6 +274,35 @@ class Game:
         self.stopped = None
         self.say("RESET")
 
+    def save_state(self, n: int):
+        data = self.core.state_data()
+        if not data:
+            self.say(f"STATE {n} NOT SAVED: OUT OF MEMORY", bad=True)
+            return
+        try:
+            paths.write_atomic(paths.state_path(self.rom_path, self.slot, n), data)
+            self.say(f"STATE {n} SAVED")
+        except OSError as e:
+            self.say(f"STATE {n} NOT SAVED: {e.strerror}".upper(), bad=True)
+
+    def load_state(self, n: int):
+        try:
+            with open(paths.state_path(self.rom_path, self.slot, n), "rb") as fh:
+                data = fh.read()
+        except OSError:
+            self.say(f"NO STATE IN SLOT {n}", bad=True)
+            return
+        rc = self.core.load_state(data)
+        if rc == 0:
+            self.stopped = None
+            # the game's saves went back with it: the save file follows, as on the other systems
+            self.save_due = time.monotonic() + SAVE_DELAY
+            self.say(f"STATE {n} LOADED")
+        elif rc == -1:
+            self.say(f"STATE {n} IS FROM ANOTHER VERSION OR DAMAGED", bad=True)
+        else:
+            self.say(f"STATE {n} DAMAGED", bad=True)
+
     # ── input ──
     def hotkey(self, name: Optional[str], mod: int) -> bool:
         if name in ("escape", "p"):
@@ -280,7 +311,7 @@ class Game:
         if name and name.startswith("f") and name[1:].isdigit():
             n = int(name[1:])
             if 1 <= n <= 4:
-                self.say("SAVE STATES AREN'T IN THE SPARK 3DS CORE YET", bad=True)
+                (self.save_state if mod & sdl.KMOD_SHIFT else self.load_state)(n)
             elif n == 9:
                 self.swap_screens()
             elif n == 10:

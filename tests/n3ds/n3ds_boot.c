@@ -3,7 +3,7 @@
  * where it stopped.
  *
  *   build/n3ds_boot game.3ds [frames] [-t] [-s prefix] [-k frame:buttons]... [-T frame:x,y]... [-S frame]...
- *                   [-P save.bin] [-W sound.wav]
+ *                   [-P save.bin] [-W sound.wav] [-X frame:state.bin]... [-L state.bin]
  *
  * -t logs every system call and request; -s writes both screens at the end to
  * prefix-top.png and prefix-bottom.png; -k holds buttons for 10 frames from the
@@ -12,7 +12,9 @@
  * screen for 10 frames, for example -T 900:160,120; -S frame also writes the
  * screens at that frame, to prefix-frame-top.png and prefix-frame-bottom.png;
  * -P loads the game's saves from a file (if it exists) and writes them back at the end;
- * -W writes what the game played to a WAV file.
+ * -W writes what the game played to a WAV file; -X saves a state after the given frame;
+ * -L starts from a saved state (frame numbers in the other options stay the game's own,
+ * so a run from a state made at frame 1000 goes on at 1000).
  *
  * Exits 0 if it ran every frame, 1 if the game halted. */
 #define _FILE_OFFSET_BITS 64
@@ -226,6 +228,10 @@ int main(int argc, char **argv) {
     const char *font = NULL;
     const char *savefile = NULL;
     const char *wavfile = NULL;
+    const char *statefile = NULL;
+    long state_at[8];
+    const char *state_to[8];
+    int nstate = 0;
     const char *sysdata[4];
     int nsysdata = 0;
     enum { MAX_DUMPS = 8, MAX_EVENTS = 512 };
@@ -241,6 +247,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-F") && i + 1 < argc) font = argv[++i];
         else if (!strcmp(argv[i], "-P") && i + 1 < argc) savefile = argv[++i];
         else if (!strcmp(argv[i], "-W") && i + 1 < argc) wavfile = argv[++i];
+        else if (!strcmp(argv[i], "-L") && i + 1 < argc) statefile = argv[++i];
+        else if (!strcmp(argv[i], "-X") && i + 1 < argc && nstate < 8) {
+            char *colon;
+            state_at[nstate] = strtol(argv[++i], &colon, 0);
+            if (*colon != ':' || !colon[1]) {
+                fprintf(stderr, "-X wants frame:file\n");
+                return 2;
+            }
+            state_to[nstate++] = colon + 1;
+        }
         else if (!strcmp(argv[i], "-Y") && i + 1 < argc && nsysdata < 4) sysdata[nsysdata++] = argv[++i];
         else if ((!strcmp(argv[i], "-m") && ndump == MAX_DUMPS) || (!strcmp(argv[i], "-k") && npress == MAX_EVENTS) ||
                  (!strcmp(argv[i], "-T") && ntouch == MAX_EVENTS) || (!strcmp(argv[i], "-S") && nshot == MAX_EVENTS)) {
@@ -280,7 +296,7 @@ int main(int argc, char **argv) {
         else frames = strtol(argv[i], NULL, 0);
     }
     if (!path) {
-        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-F font.bcfnt] [-P save] [-W sound.wav] [-Y titleid:file]... [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
+        fprintf(stderr, "usage: n3ds_boot game.3ds [frames] [-t] [-s prefix] [-F font.bcfnt] [-P save] [-W sound.wav] [-X frame:state]... [-L state] [-Y titleid:file]... [-m hexaddr:hexlen]... [-k frame:buttons]... [-T frame:x,y]... [-S frame]...\n");
         return 2;
     }
     FILE *f = fopen(path, "rb");
@@ -315,6 +331,34 @@ int main(int argc, char **argv) {
             fclose(sf);
         }
     }
+    long first = 0;
+    if (statefile) {
+        FILE *sf = fopen(statefile, "rb");
+        void *blob = NULL;
+        long n = 0;
+        if (sf) {
+            fseeko(sf, 0, SEEK_END);
+            n = (long)ftello(sf);
+            fseeko(sf, 0, SEEK_SET);
+            blob = n > 0 ? malloc((size_t)n) : NULL;
+            if (blob && fread(blob, 1, (size_t)n, sf) != (size_t)n) n = 0;
+            fclose(sf);
+        }
+        struct timespec la, lb;
+        clock_gettime(CLOCK_MONOTONIC, &la);
+        int rc = blob && n ? n3ds_state_load(s, blob, (size_t)n, 1) : -1;
+        clock_gettime(CLOCK_MONOTONIC, &lb);
+        free(blob);
+        if (rc) {
+            printf("state: could not load %s (%d)\n", statefile, rc);
+            n3ds_destroy(s);
+            fclose(f);
+            return 2;
+        }
+        first = (long)s->frames;
+        printf("state: loaded %s (%ld bytes, frame %ld) in %.1f ms\n", statefile, n, first,
+               (double)(lb.tv_sec - la.tv_sec) * 1e3 + (double)(lb.tv_nsec - la.tv_nsec) / 1e6);
+    }
     g_s = s;
     s->log = print_line;
     s->trace = trace;
@@ -328,7 +372,7 @@ int main(int argc, char **argv) {
     u32 wav_frames = 0;
     u64 loud = 0;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    for (long i = 0; i < frames && !s->halted; i++) {
+    for (long i = first; i < frames && !s->halted; i++) {
         u32 keys = 0;
         for (int k = 0; k < npress; k++)
             if (i >= press_at[k] && i < press_at[k] + 10) keys |= press_keys[k];
@@ -352,6 +396,21 @@ int main(int argc, char **argv) {
                 char pre[1024];
                 snprintf(pre, sizeof pre, "%s-%ld", shot, i + 1);
                 save_screens(s, pre);
+            }
+        for (int k = 0; k < nstate; k++)
+            if (state_at[k] == i + 1) {
+                struct timespec sa, sb;
+                clock_gettime(CLOCK_MONOTONIC, &sa);
+                size_t n = 0;
+                void *blob = n3ds_state_get(s, &n);
+                clock_gettime(CLOCK_MONOTONIC, &sb);
+                FILE *sf = blob ? fopen(state_to[k], "wb") : NULL;
+                int ok = sf && fwrite(blob, 1, n, sf) == n;
+                if (sf) fclose(sf);
+                printf("state: %s %s (%zu bytes) in %.1f ms\n", ok ? "wrote" : "could not write",
+                       state_to[k], n,
+                       (double)(sb.tv_sec - sa.tv_sec) * 1e3 + (double)(sb.tv_nsec - sa.tv_nsec) / 1e6);
+                n3ds_state_free(blob);
             }
     }
     clock_gettime(CLOCK_MONOTONIC, &b);

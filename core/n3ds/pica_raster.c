@@ -1662,3 +1662,41 @@ void pica_jobs_free(n3ds_pica *p) {
     free(q);
     p->jobs = NULL;
 }
+
+/* Save states: the last two presented screens, so n3ds_screen shows the same picture
+ * right after a load as it did when the state was made */
+void pica_shots_save(n3ds *s, n3ds_sw *w) {
+    struct pica_jobs *q = s->pica ? s->pica->jobs : NULL;
+    if (!q || !q->shot[0][0]) {
+        sw_u32(w, 0);
+        return;
+    }
+    sw_u32(w, 1);
+    sw_u32(w, q->presents);
+    for (int b = 0; b < 2; b++)
+        for (int k = 0; k < 2; k++) {
+            u8 ok = q->shot_ok[b][k] && q->shot[b][k];
+            sw_put(w, &ok, 1);
+            if (ok) sw_put(w, q->shot[b][k], (k ? 320 : 400) * 240 * 3);
+        }
+}
+
+void pica_shots_load(n3ds *s, n3ds_sr *r) {
+    if (!sr_u32(r)) return;
+    struct pica_jobs *q = get_jobs(s->pica);
+    u32 presents = sr_u32(r);
+    for (int b = 0; b < 2; b++)
+        for (int k = 0; k < 2; k++) {
+            u8 ok = 0;
+            sr_take(r, &ok, 1);
+            size_t n = (size_t)(k ? 320 : 400) * 240 * 3;
+            const u8 *d = ok ? sr_get(r, n) : NULL;
+            if (q && !q->shot[b][k]) q->shot[b][k] = malloc(n);
+            if (!q || !q->shot[b][k]) continue;
+            if (d) memcpy(q->shot[b][k], d, n);
+            q->shot_ok[b][k] = d != NULL;
+        }
+    if (!q) return;
+    q->presents = presents;
+    q->shot_mark[0] = q->shot_mark[1] = pica_job_mark(s);
+}

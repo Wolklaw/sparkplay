@@ -84,6 +84,16 @@ S3_API size_t s3_audio(s3_core *c, int16_t *out, size_t max_frames);
  * it runs */
 S3_API const char *s3_halt_reason(s3_core *c);
 
+/* Save states: the whole console between two frames. s3_state_get writes up to cap
+ * bytes into out and returns the state's full size (0 = out of memory); call with
+ * out = NULL first to learn the size, then again with a buffer that big for the same
+ * state. s3_state_load returns 0, or -1 if the data isn't a state of this game from this
+ * version of the core; the game goes on unchanged then (-2: it couldn't be put back,
+ * out of memory, and the game has stopped; see s3_halt_reason). Loading moves the game's own
+ * saves back to the state's too (s3_save_get gives those from then on). */
+S3_API size_t s3_state_get(s3_core *c, uint8_t *out, size_t cap);
+S3_API int s3_state_load(s3_core *c, const void *data, size_t size);
+
 /* Starts the game over, keeping its saves */
 S3_API int s3_reset(s3_core *c, char *err, int errlen);
 

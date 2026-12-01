@@ -82,6 +82,8 @@ def lib():
         f("s3_audio", S, P, C.POINTER(C.c_int16), S)
         f("s3_halt_reason", C.c_char_p, P)
         f("s3_reset", I, P, C.c_char_p, I)
+        f("s3_state_get", S, P, C.POINTER(C.c_uint8), S)
+        f("s3_state_load", I, P, C.c_char_p, S)
     return _lib
 
 
@@ -151,6 +153,20 @@ class Core3DS:
         buf = (C.c_uint8 * n)()
         got = self.L.s3_save_get(self.h, buf, n)
         return bytes(buf) if got == n else b""
+
+    def state_data(self) -> bytes:
+        """A save state of the console as it is now (b"" if out of memory)."""
+        n = self.L.s3_state_get(self.h, None, 0)
+        if not n:
+            return b""
+        buf = (C.c_uint8 * n)()
+        got = self.L.s3_state_get(self.h, buf, n)
+        return bytes(buf) if got == n else b""
+
+    def load_state(self, data: bytes) -> int:
+        """0 = loaded; -1 = not a state of this game from this core (nothing changed);
+        -2 = couldn't go back after a damaged one (the game stopped)."""
+        return int(self.L.s3_state_load(self.h, data, len(data)))
 
     def set_input(self, buttons: int, circle=(0, 0), cstick=(0, 0), touch=None) -> None:
         tx, ty = touch if touch else (0, 0)

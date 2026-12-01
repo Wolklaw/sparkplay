@@ -247,6 +247,8 @@ void pica_fill_part(const pica_fill_job *j, int part, int parts);
 void pica_queue_xfer(n3ds *s, const pica_xfer_job *j, int solo);
 void pica_queue_fill(n3ds *s, const pica_fill_job *j);
 void pica_jobs_free(n3ds_pica *p);   /* finishes the queued jobs first */
+void pica_shots_save(n3ds *s, n3ds_sw *w);   /* save states: the presented screens */
+void pica_shots_load(n3ds *s, n3ds_sr *r);
 
 /* pica_xfer.c: colour formats shared with display transfers */
 void pica_decode_color(u32 fmt, const u8 *p, u8 rgba[4]);

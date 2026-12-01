@@ -872,3 +872,37 @@ int aac_decode_adts(aac_dec *d, const u8 *data, u32 len, s16 *left, s16 *right, 
     info->blocks = done;
     return done * AAC_FRAME;
 }
+
+/* ───────────── save states ─────────────
+ * What carries from one frame to the next: the overlap, window shapes, the channel
+ * layout and the noise generator. */
+#define AAC_STATE_SIZE (sizeof(float) * AAC_MAX_CH * AAC_FRAME * 2 + AAC_MAX_CH * 2 + 8)
+
+size_t aac_state_size(void) { return AAC_STATE_SIZE; }
+
+void aac_state_save(const aac_dec *d, u8 *out) {
+    u8 *p = out;
+    memcpy(p, d->overlap, sizeof d->overlap), p += sizeof d->overlap;
+    memcpy(p, d->pcm, sizeof d->pcm), p += sizeof d->pcm;
+    memcpy(p, d->prev_shape, AAC_MAX_CH), p += AAC_MAX_CH;
+    memcpy(p, d->role, AAC_MAX_CH), p += AAC_MAX_CH;
+    s32 nch = d->nch;
+    memcpy(p, &nch, 4), p += 4;
+    memcpy(p, &d->rng, 4);
+}
+
+int aac_state_load(aac_dec *d, const u8 *in) {
+    const u8 *p = in + sizeof d->overlap + sizeof d->pcm + AAC_MAX_CH * 2;
+    s32 nch;
+    memcpy(&nch, p, 4);
+    if (nch < 0 || nch > AAC_MAX_CH) return -1;
+    p = in;
+    memcpy(d->overlap, p, sizeof d->overlap), p += sizeof d->overlap;
+    memcpy(d->pcm, p, sizeof d->pcm), p += sizeof d->pcm;
+    memcpy(d->prev_shape, p, AAC_MAX_CH), p += AAC_MAX_CH;
+    memcpy(d->role, p, AAC_MAX_CH), p += AAC_MAX_CH + 4;
+    for (int i = 0; i < AAC_MAX_CH; i++) d->prev_shape[i] &= 1;
+    d->nch = nch;
+    memcpy(&d->rng, p, 4);
+    return 0;
+}

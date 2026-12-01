@@ -84,8 +84,11 @@ It is new and incomplete:
   Sapphire and Ultra Moon reach their intros. Super Mario Maker stops at "no Personal Mii": it
   needs the Mii data from a real console.
 - It isn't full speed yet: about 45 to 55 frames a second of the 3DS's 60 on a fast PC.
-- No save states yet (F1 to F4 say so). Saves are kept per console in
-  `.../spark-play/3ds/consoleN/Spark/saves`, one file per game, with five backups.
+- Save states work (Shift+F1-F4 save, F1-F4 load). A state holds the whole console, so it
+  is large: 7 to 25 MB, depending on the game. A state from another version of Spark Play
+  may not load. Loading one also puts the game's own save back to how it was then.
+- Saves are kept per console in `.../spark-play/3ds/consoleN/Spark/saves`, one file per
+  game, with five backups.
 - Games that need system data (some do) read it from `.../spark-play/3ds/system`, as
   `<title id>.app` or `.romfs` files dumped from your own 3DS. None is included.
 - The text font is Spark Play's own, drawn from Noto (see `THIRD-PARTY.md`), so in-game text
