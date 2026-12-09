@@ -1,15 +1,20 @@
 name: Release
 
 # Every push to main that raises VERSION in frontend/sparkplay/__init__.py publishes a release:
-# the Windows installer and the Linux download (the source with the cores already built, for
+# the signed Windows installer and the Linux download (the source with the cores already built, for
 # install.sh).
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      test:
+        description: Build and sign the current version without publishing it
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
@@ -28,7 +33,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' frontend/sparkplay/__init__.py)
-          if gh release view "v$version" --json tagName >/dev/null 2>&1; then released=true; else released=false; fi
+          if [ "${{ inputs.test }}" != true ] && gh release view "v$version" --json tagName >/dev/null 2>&1; then released=true; else released=false; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "released=$released" >> "$GITHUB_OUTPUT"
           echo "Version $version, already released: $released"
@@ -100,20 +105,86 @@ jobs:
           Stop-Process -Id $app.Id -Force
       - uses: actions/upload-artifact@v4
         with:
+          name: windows-unsigned
+          path: dist/SparkPlay-Setup-*.exe
+          if-no-files-found: error
+
+  # Only this job can sign: the `signing` environment is open to main alone, and the builds never see it
+  sign:
+    needs: [version, windows]
+    runs-on: windows-latest
+    environment: signing
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-unsigned
+          path: dist
+
+      - name: Sign in to Azure
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign the installer
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: wolklaw-signing
+          certificate-profile-name: nexdesk
+          files: ${{ github.workspace }}\dist\SparkPlay-Setup-${{ needs.version.outputs.version }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Spark Play
+          # Nothing the build job could have left in the cache runs here
+          cache-dependencies: false
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Check the signature
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature "dist/SparkPlay-Setup-${{ needs.version.outputs.version }}.exe"
+          $signature | Format-List Status, StatusMessage
+          if ($signature.Status -ne "Valid") { throw "The installer's signature is not valid" }
+          if (-not $signature.TimeStamperCertificate) { throw "The signature has no timestamp, so it would expire" }
+
+      - uses: actions/upload-artifact@v4
+        with:
           name: windows
           path: dist/SparkPlay-Setup-*.exe
+          if-no-files-found: error
 
   publish:
-    needs: [version, cores, windows]
+    needs: [version, cores, sign]
+    if: ${{ !inputs.test }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
+          name: linux
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
       - name: Get Azahar's source, which goes with its binaries in the installers
         run: |
           . packaging/downloads.env
