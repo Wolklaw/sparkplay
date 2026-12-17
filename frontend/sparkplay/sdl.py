@@ -4,6 +4,7 @@ not its headers). Values are from SDL3's public headers."""
 import ctypes as C
 import os
 import sys
+import time
 
 _lib = None
 NAME = "SDL3.dll" if sys.platform == "win32" else "libSDL3.so.0"
@@ -26,6 +27,8 @@ def lib():
 
 INIT_AUDIO, INIT_VIDEO, INIT_GAMEPAD = 0x10, 0x20, 0x2000
 WINDOW_OPENGL, WINDOW_RESIZABLE, WINDOW_HIGH_PIXEL_DENSITY = 0x2, 0x20, 0x2000
+GL_DOUBLEBUFFER, GL_DEPTH_SIZE, GL_CONTEXT_MAJOR_VERSION, GL_CONTEXT_MINOR_VERSION = 5, 6, 17, 18
+GL_CONTEXT_PROFILE_MASK, GL_PROFILE_CORE = 20, 1
 PIXELFORMAT_XRGB8888 = 0x16161804
 PIXELFORMAT_ARGB8888 = 0x16362004
 TEXTUREACCESS_STREAMING = 1
@@ -150,6 +153,13 @@ def _bind(L):
     f("SDL_CreateSurface", C.POINTER(Surface), C.c_int, C.c_int, C.c_uint32)
     f("SDL_DestroySurface", None, C.POINTER(Surface))
     f("SDL_CreateSoftwareRenderer", P, C.POINTER(Surface))
+    f("SDL_GL_SetAttribute", C.c_bool, C.c_int, C.c_int)
+    f("SDL_GL_CreateContext", P, P)
+    f("SDL_GL_DestroyContext", C.c_bool, P)
+    f("SDL_GL_MakeCurrent", C.c_bool, P, P)
+    f("SDL_GL_GetProcAddress", P, C.c_char_p)
+    f("SDL_GL_SetSwapInterval", C.c_bool, C.c_int)
+    f("SDL_GL_SwapWindow", C.c_bool, P)
     f("SDL_CreateRenderer", P, P, C.c_char_p)
     f("SDL_DestroyRenderer", None, P)
     f("SDL_SetRenderVSync", C.c_bool, P, C.c_int)
@@ -167,17 +177,24 @@ def _bind(L):
     f("SDL_SetRenderScale", C.c_bool, P, C.c_float, C.c_float)
     f("SDL_RenderDebugText", C.c_bool, P, C.c_float, C.c_float, C.c_char_p)
     f("SDL_RenderReadPixels", P, P, P)
+    f("SDL_HideCursor", C.c_bool)
+    f("SDL_ShowCursor", C.c_bool)
     f("SDL_PollEvent", C.c_bool, C.POINTER(Event))
     f("SDL_OpenGamepad", P, C.c_uint32)
     f("SDL_CloseGamepad", None, P)
+    f("SDL_RumbleGamepad", C.c_bool, P, C.c_uint16, C.c_uint16, C.c_uint32)
     f("SDL_GetGamepadName", C.c_char_p, P)
     f("SDL_HasGamepad", C.c_bool)
+    f("SDL_GetGamepadType", C.c_int, P)
+    f("SDL_GetGamepadButtonLabel", C.c_int, P, C.c_int)
     f("SDL_OpenAudioDeviceStream", P, C.c_uint32, C.POINTER(AudioSpec), P, P)
     f("SDL_ResumeAudioStreamDevice", C.c_bool, P)
     f("SDL_PutAudioStreamData", C.c_bool, P, P, C.c_int)
     f("SDL_GetAudioStreamQueued", C.c_int, P)
     f("SDL_ClearAudioStream", C.c_bool, P)
     f("SDL_DestroyAudioStream", None, P)
+    if hasattr(L, "SDL_SetAudioStreamGain"):   # SDL 3.2 and later
+        f("SDL_SetAudioStreamGain", C.c_bool, P, C.c_float)
     f("SDL_GetPerformanceCounter", C.c_uint64)
     f("SDL_GetPerformanceFrequency", C.c_uint64)
     f("SDL_DelayPrecise", None, C.c_uint64)
@@ -186,3 +203,23 @@ def _bind(L):
 def error() -> str:
     msg = lib().SDL_GetError()
     return msg.decode("utf-8", "replace") if msg else "unknown SDL error"
+
+
+class Cursor:
+    """The mouse pointer over a game: there while the mouse is being moved, gone two seconds after."""
+    REST = 2.0
+
+    def __init__(self):
+        self.shown, self.moved = True, time.monotonic()
+
+    def event(self, kind: int):
+        if kind in (EVENT_MOUSE_MOTION, EVENT_MOUSE_BUTTON_DOWN):
+            self.moved = time.monotonic()
+            if not self.shown:
+                self.shown = True
+                lib().SDL_ShowCursor()
+
+    def rest(self):
+        if self.shown and time.monotonic() - self.moved > self.REST:
+            self.shown = False
+            lib().SDL_HideCursor()

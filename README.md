@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>A Game Boy, Game Boy Color, Game Boy Advance and 3DS emulator for Windows and Linux.</b><br>
+  <b>A Game Boy, Game Boy Color, Game Boy Advance, 3DS and N64 emulator for Windows and Linux.</b><br>
   Our own emulators, several games at once, and a link cable between them.
 </p>
 
@@ -34,8 +34,9 @@
 
 ---
 
-Spark Play plays Game Boy, Game Boy Color, Game Boy Advance and 3DS games on your PC. Its Game Boy, Game Boy
-Advance and 3DS emulators are written for Spark Play from scratch. Each game opens in its own window with its
+Spark Play plays Game Boy, Game Boy Color, Game Boy Advance and 3DS games on your PC, and now N64 games (new,
+see [N64](#n64)) and a few GameCube ones (early, see [GameCube](#gamecube-early)). Its Game Boy, Game Boy
+Advance, 3DS, N64 and GameCube emulators are written for Spark Play from scratch. Each game opens in its own window with its
 own save, so you can run two copies of the same game, cable them together and trade with yourself. There are
 no ads, no accounts and no telemetry, and no games or console files are included: bring your own.
 
@@ -52,7 +53,7 @@ Here is what Spark Play does, and where you can check each point yourself.
 |---|---|---|
 | Ads | None | The source is in this repository |
 | Account | None | Nothing in the app asks for one |
-| Servers it contacts | None. The Windows installer has everything in it. The Linux installer downloads Azahar's 3DS engine from GitHub once, checked against a SHA-256 hash | [`packaging/downloads.env`](packaging/downloads.env), and search the source for web addresses |
+| Servers it contacts | None while you play on your own. Hosting or joining a [seed](#seeds) connects the players' PCs to each other, and asks a public STUN server (Cloudflare's or Google's) for your public address. The Windows installer has everything in it. The Linux installer downloads Azahar's 3DS engine from GitHub once. The [randomizers](#randomizers) are downloaded from GitHub (and, for Twilight Princess, nuget.org) only if you press Download. On Windows, [native code](#n64) downloads a C compiler from GitHub the first time. Every download is checked against a SHA-256 hash | [`packaging/downloads.env`](packaging/downloads.env), and search the source for web addresses |
 | Game Boy and GBA emulators | Our own, in C | [`core/gb`](core/gb), [`core/gba`](core/gba), and [Features](#features) for the test results |
 | 3DS emulator | Our own, written from public documentation. Azahar's engine is kept for what ours can't run yet | [3DS](#3ds) |
 | Games and console files | None included. You play your own dumps | [FAQ](#faq) |
@@ -63,8 +64,9 @@ Here is what Spark Play does, and where you can check each point yourself.
 
 On Linux? Go to [On Linux](#on-linux).
 
-**You need:** Windows 10 or 11, 64-bit, and your own games (`.gb`, `.gbc`, `.gba`, `.zip`, or decrypted
-`.3ds`, `.cci`, `.cxi` and `.3dsx`).
+**You need:** Windows 10 or 11, 64-bit, and your own games (`.gb`, `.gbc`, `.gba`, `.zip`, decrypted
+`.3ds`, `.cci`, `.cxi` and `.3dsx`, N64 `.z64`, `.n64` and `.v64`, or GameCube `.rvz`, `.iso`, `.gcm` and
+`.wia`).
 
 **Then:**
 1. Download `SparkPlay-Setup-<version>.exe` from the
@@ -142,6 +144,221 @@ Where our emulator can't run something, Spark Play uses Azahar's engine, in the 
 **3DS: Spark Play's own engine** in Settings. Saves move between the two, so a game keeps its progress
 whichever one runs it.
 
+### N64
+
+Spark Play has its own N64 emulator (`core/n64`), written from scratch. It is the newest part of Spark Play
+and is early:
+
+- Its CPU passes our 92 instruction checks and all 26 of Dillon's N64 CPU test ROMs. Its RSP and RDP pass
+  our own checks.
+- Ocarina of Time and Majora's Mask are what it has been tested on most, with scripted play: menus, Link's
+  moves, items, songs, chests, cutscenes and area changes. Super Mario 64 (US) reaches its title screen.
+  Nobody has played any of them through on it yet, so save often.
+- Not exact yet: CPU timing, and parts of the RDP (YUV and detail textures, the chroma key and unusual
+  blender modes). Expect some wrong drawing, and games that stop, above all outside those two.
+- Saves in EEPROM (`.eep`), SRAM (`.sra`) and Flash (`.fla`), with the same four slots as other systems.
+- `.z64`, `.n64` and `.v64` files.
+- Two renderers: an accurate one (RDP emulation, at the N64's own resolution) and a fast GPU one (sharper,
+  at a higher resolution, and still experimental). **Auto**, the default, uses the fast one for the
+  versions of Ocarina of Time and Majora's Mask listed below and the accurate one for every other game.
+  Settings, the pause menu and F9 pick one renderer for all games instead. If the fast one can't start,
+  the accurate one is used.
+- Anti-aliasing for the fast renderer (off, 2x, 4x or 8x; 4x by default) smooths the edges of 3D
+  shapes. It works from 2x resolution up and only changes the picture you see, not what the game reads.
+- **60 FPS** (off by default, fast renderer): games that run at 20 or 30 frames a second are shown at 60,
+  with in-between pictures. The game runs as before; the picture comes about 1/30 of a second later, and
+  the HUD isn't smoothed.
+- **Native code** for Ocarina of Time and Majora's Mask (the versions listed below): the game's own code is
+  translated on your computer from your own ROM, once, in the background, and kept in Spark Play's data folder
+  (107 to 127 MB a game). It is on by default and only a few percent faster for now. Until it's ready, the
+  game runs the same way in the interpreter. Linux needs gcc for it. On Windows, Spark Play downloads a C compiler
+  ([w64devkit](https://github.com/skeeto/w64devkit), 190 MB unpacked); that has only been tried under Wine.
+- Volume for every N64 game, in Settings and in the pause menu.
+- A Rumble Pak in the controller (on by default): when a game runs its motor, your controller
+  rumbles. Turn it off in Settings under **N64 controller** or in the pause menu.
+
+On a controller, the right stick presses the C buttons, as on the N64 pad, except in the versions of
+Ocarina of Time and Majora's Mask listed next, where it can turn the camera instead.
+
+These versions have extra options, in Settings under **Ocarina of Time and Majora's Mask** and in the
+game's pause menu:
+
+- Ocarina of Time from the US GameCube disc (the N64 game the disc holds), and the disc's Master Quest
+- Ocarina of Time 1.0 (US), the N64 cartridge
+- Majora's Mask (US)
+
+From Settings they apply from the next launch; from the pause menu they apply at once. Either way they are
+saved for next time:
+
+- **Free camera on the right stick** (on by default). The right stick turns the camera around Link and up or
+  down; it stays where you leave it until you stop touching it for a few seconds or press Z, then the game's
+  own camera takes over again. The camera comes in short of walls instead of going through them, and stops
+  turning before it would reach Link's head. With it on,
+  the C buttons move to the D-pad (also C-right on the right shoulder and C-up on R3). Options: invert either axis, and speed from
+  50% to 200%. In first person and while aiming the slingshot, bow, hookshot or boomerang, the right stick
+  aims too, alongside the left one (up looks up; the invert options apply). Limits: it only steers the
+  normal follow camera (not in dungeons' fixed views or cutscenes), and it does not see moving objects such
+  as platforms, only the level's own walls.
+- **Text speed**: the game's, 2x, 3x or 5x. Pauses written into the text still happen.
+- **Fast chests**: every chest opens with the short animation (the one the game uses for small items), so the
+  item shows up about 5 seconds sooner on big items. Big chests still look big. Off by default.
+- **Fast songs**: after you play a song on the ocarina, its name comes up and it takes effect right away;
+  Link doesn't play it back first (about 5 seconds saved each time). In Majora's Mask it also shortens the
+  trip back to the first day after the Song of Time: you see the clocks for about a second, then the
+  white screen; Link's fall through the spiral of clocks is skipped (about 13 seconds saved). The swirl after
+  the Song of Double Time is about 4 seconds shorter; the clock moves forward the same way. After the Song of
+  Soaring and "Yes", Link's flight out in the red void is about 2.5 seconds shorter: the same steps, at
+  twice the pace once the void has turned red. In Ocarina of Time the arrival after a warp song is about
+  3 seconds shorter: the camera sweep is skipped and Link steps out of the light as usual (OoT Randomizer seeds already have no warp cutscenes). Off by default.
+- **Fast mask changes** (Majora's Mask): putting on or taking off the Deku, Goron or Zora Mask gives you
+  Link back after about 1.5 seconds instead of 4 to 6. The close-up of the mask and Link's scream are
+  skipped; you still see the white flash and the new form. Off by default.
+- **Skip area intros**: the first time you enter a place, the camera pan over it is skipped and you have
+  Link right away (about 5 to 13 seconds saved each). In Ocarina of Time it covers the 14 pans found so
+  far: Kakariko Village, the Graveyard, Lake Hylia, Zora's Domain, Zora's Fountain, Gerudo Valley,
+  Gerudo's Fortress, the Desert Colossus, Death Mountain Trail, Goron City, Lon Lon Ranch, Hyrule Castle,
+  the Temple of Time and Jabu-Jabu's Belly. In Majora's Mask, 17: the Southern Swamp, Woodfall, Deku Palace,
+  Woodfall Temple, Snowhead, Snowhead Temple, the Goron Shrine, Romani Ranch, Gorman Track, Great Bay Coast,
+  Zora Hall, Waterfall Rapids, Ikana Canyon, Ikana Graveyard, Stone Tower and Stone Tower Temple (both
+  ways up). Story scenes and boss introductions still play. In Ocarina of Time the place's name card
+  isn't shown when the pan is skipped; in Majora's Mask it still comes up, over the game. The OoT Randomizer
+  seed it was tried on had no such pans to begin with. Off by default.
+- **No camera shake** and **no low-health beep** (in Ocarina of Time this one also stops Link's tired pose
+  at low health).
+- **No call from Navi** (Tatl in Majora's Mask): no "Hey!" or "Listen!" when the C-up icon starts
+  flashing. The icon still flashes, and pressing C-up still talks to her. In Ocarina of Time, the talks
+  Navi starts on her own (the first time Link walks into some places) wait for C-up as well. Off by default.
+- **Skip the intro**: the Nintendo logo goes straight to the file select. Off by default.
+- **D-pad in menus**: the D-pad moves the cursor in the pause menu and the file select, as the stick does.
+  During play it does what it did before (with the free camera on, the C buttons), and so does it while
+  the ocarina is out. Text box choices still use the stick. Off by default.
+- **D-pad boots and tunics** (Ocarina of Time): as adult Link, D-left puts on the Iron Boots, D-right the
+  Hover Boots, D-up the Goron Tunic and D-down the Zora Tunic, without opening the pause menu. Press the
+  same direction again to go back to the Kokiri ones. Only items you own; not during cutscenes, text or
+  scene changes. With it on, the pad's D-pad is the N64 D-pad in play too, except while a text box or
+  the ocarina is up; with the free camera layout the C buttons are still on the face buttons, RB and the
+  right stick click. Off by default.
+- **D-pad masks and ocarina** (Majora's Mask): in play, D-up puts on the Goron Mask, D-left the Deku
+  Mask, D-right the Zora Mask and D-down takes out the ocarina, whatever is on the C buttons. Only items
+  you have; the game decides the rest, as with a C button. For about a tenth of a second the item sits on
+  C-left (the HUD shows it), then C-left gets its own item back. The D-pad works the same way as for the
+  boots and tunics switch above. Off by default.
+  An OoT Randomizer seed has D-pad shortcuts of its own: there the seed's work and this switch does nothing.
+- **Start skips cutscenes**: press Start in a cutscene, or while Link holds up an item. It runs through at
+  high speed, text included, until Link can move or something needs you (a question, a song to play); press
+  Start again to stop. In Ocarina of Time, most of the ones that play as you enter an area are skipped whole.
+  The game carries on as if you had watched it. Off by default.
+- **Start where saved** (Ocarina of Time): a loaded file starts at the entrance Link last came in by, not at
+  his house or the Temple of Time. Dungeons and grottos work as in the game. Off by default.
+- **Autosave**: the file is saved a moment after Link comes into a new area. In Ocarina of Time it is the save
+  the pause menu makes. In Majora's Mask it is like an owl statue's: loading it puts Link back at that area's
+  entrance, at that time, as often as you like, until the game saves the file itself (as the Song of Time
+  does). It starts once Link has first reached Clock Town; grottos and minigames aren't saved, and a real owl
+  save isn't touched. Off by default.
+- **Fast block push**: the ordinary push and pull blocks move two to three times as fast (a few special ones in Majora's Mask keep their own speed).
+  Other moving blocks and statues keep their speed. Off by default.
+- **Full-detail Link** (Ocarina of Time): Link isn't swapped for his low-detail model when he is a little
+  away from the camera. Off by default.
+- **Far actors**: people and objects past their draw distance are still drawn. They stand still until Link
+  gets near, because the game only moves them then. Off by default.
+- **Music and effects volume**, apart from each other.
+- **Cheats**: infinite health (a hit that takes the last heart still kills), magic, ammo (for items you have)
+  and rupees. All off by default.
+- **Widescreen 16:9**, with the fast renderer only (F8 in game). The game draws a wider view; the HUD
+  keeps its 4:3 shape, in the middle of the screen. Pause menu panels are drawn wider.
+
+Other versions and regions don't have them yet. How they were checked: each option is tested on the games it
+is for, in `tests/n64/hooks`, mostly in and around Kokiri Forest (Ocarina of Time, all three versions) and
+South Clock Town (Majora's Mask). One Ocarina of Time Randomizer seed passes the same tests, apart from the
+options the seed already covers itself. Nobody has played a whole game with them on.
+
+### GameCube (early)
+
+Spark Play has its own GameCube emulator (`core/gc`), written from scratch, and most of the work so far has
+gone into **Twilight Princess** (US). It plays `.rvz`, `.iso`, `.gcm` and `.wia` discs.
+
+For every game:
+
+- **Resolution** up to 8 times the GameCube's, **anti-aliasing** and sharper textures at an angle. The graphics
+  card draws the picture; there is a software renderer for cards that can't, but it's slow and draws less.
+- **Save states**, and a memory card for each game, made on its first launch and kept in `saves`.
+- The same [pause menu](#keys-n64) as the N64 games.
+
+For The Wind Waker and Twilight Princess (the US discs, and seeds made from them), in Settings and in the pause
+menu:
+
+- **60 FPS**: the game draws 30 pictures a second, and Spark Play adds one in between each. Off by default.
+- **Widescreen 16:9**: the game shows more at the sides; it isn't stretched. Off by default.
+- **Autosave**: the file is saved a moment after Link comes into a new area. It's the game's own save, so loading
+  it starts where that would. The file has to exist: answer Yes when the game asks to make one. Off by default.
+
+For Twilight Princess only:
+
+- **Draw further**: people and objects are drawn from further away. Off by default.
+- **Free camera on the right stick**: up and down tilt the view, left and right turn it, with the directions and
+  the speed up to you. Click the stick to look through Link's eyes. On by default.
+- **Iron boots on the left stick's click** (B on the keyboard): on and off, without giving them an item button.
+  Off by default.
+- **Instant text**, **rupee messages only once**, **no low-health beep** and **skip the logos**. Off by default.
+- **Music and effects volume**, apart from each other.
+- **Cheats**: infinite health (a hit that takes the last heart still kills), lantern oil, ammo and rupees. All
+  off by default.
+
+What was tried, on one fast PC (Ryzen 7 7800X3D, Radeon RX 6800 class) running Linux. Slower
+PCs haven't been. The Windows app has only been run under Wine, where Twilight Princess plays at 60 fps:
+
+- **Twilight Princess**: the start of the story, saving in the game and loading that save after a restart, and a
+  look at many places further on, on foot, as a wolf and on Epona. 60 fps with the options above on. Nobody has
+  played it through.
+- **Super Smash Bros. Melee**: the opening and its demo fights. **Pokemon Colosseum**: to the main menu, with a
+  save file on its card. Both at full speed.
+- **Ocarina of Time / Master Quest disc**: its game menu. The N64 game in it starts, but saving in it doesn't
+  reach the card, so use save states. The N64 ROM on that disc plays better on Spark Play's N64 emulator.
+
+Known gaps:
+
+- Sound works for games with Nintendo's AX sound program and for Twilight Princess's own. Some effects are
+  missing (reverb, surround) and some volumes are estimates.
+- None of it has been compared with a real GameCube.
+
+Controls are the same as N64, with C and V for the X and Y buttons, I J K L for the C stick, and R to look
+through Link's eyes in Twilight Princess. On a controller the triggers are analog and the shoulder buttons are Z.
+
+### Seeds
+
+A seed is Spark Play's own randomizer, for **Ocarina of Time** (N64, version 1.0 US), **Majora's Mask** (N64, US),
+**Twilight Princess** and **The Wind Waker** (both GameCube, US), or any of them as one: an item for one game can be
+anywhere in the others. Press **Make a seed** in the library.
+
+- Your game file stays as it is. A seed is a small file of its own, and items change places while the game runs.
+- With several games in a seed, the pause menu takes you from one to the other.
+- The pause menu lists what you can get now and what you've had, area by area.
+- Gossip Stones give hints about the seed. In Twilight Princess the fortune teller in Castle Town does, in The
+  Wind Waker the fishmen.
+- **Multiplayer**: type everyone's names under PLAYERS and say who plays what. What you find can be for
+  somebody else, and reaches them when you're both connected. You don't have to play at the same time.
+
+To play one together:
+
+1. One person picks the seed in the library and presses **Host**, then sends the others the invite. The library
+   window has to stay open for as long as anyone is to stay connected.
+2. Everyone else presses **Join a seed**, pastes the invite, and sends back the answer Spark Play shows. The host
+   pastes it under THEIR ANSWER and presses **Let in**. On the same network that usually isn't needed.
+3. Each person picks their name and plays their own copy of the game.
+
+Invites and answers have your IP address in them, so send them privately. The connection goes straight from PC to PC, without
+an account or a port to forward. Some routers don't allow that; then the host has to forward port
+27464 (UDP and TCP), or everyone has to be on the same VPN.
+
+What was checked: items crossing both ways between Ocarina of Time on Linux and Majora's Mask in the Windows app
+under Wine, connecting through two simulated home routers, and four players on one PC, with one of the four games
+each, getting items from each other. It hasn't been tried on a Windows PC or between two real homes, and nobody has
+played a seed to the end. Dungeon entrances can be shuffled in the N64 games only, other entrances in none of them. Shops
+stay as they are in the GameCube games.
+
+Seeds made elsewhere play too: a `.patch` from tprandomizer.com plays from your own Twilight Princess disc, and a ROM
+from an N64 randomizer opens like any other.
+
 ### Several games at once
 
 - Press **Play** again to open another window. Each window has its own save slot (1 to 4), so the same game
@@ -153,7 +370,8 @@ whichever one runs it.
 
 - Four save slots per game, and four save states (Shift+F1 to F4 to save, F1 to F4 to load).
 - The last five versions of every save are kept in `saves/backups`, so a bad save can be undone.
-- **Import .sav** brings in a save from another emulator or a cartridge dump.
+- **Import .sav** brings in a save from another emulator or a cartridge dump. For N64 games it's
+  **Import save**, for `.eep`, `.sra` and `.fla` files.
 
 ### In every window
 
@@ -207,6 +425,35 @@ Azahar is a separate open-source 3DS emulator. Spark Play loads its libretro bui
 | F10 | Change the layout |
 
 Fast forward, save states, full screen, screenshots and pause work as on the other systems.
+
+### Keys (N64)
+
+| Key | What it does |
+|---|---|
+| X / Z | A / B |
+| A or Space | Z |
+| Q / W | L / R |
+| Enter | Start |
+| Arrows | Control stick (hold Shift for half) |
+| I J K L | C buttons |
+| T F G H | D-pad |
+
+Fast forward, save states, full screen and screenshots work as on the other systems. On a controller,
+the left trigger is Z and the right stick presses the C buttons.
+
+**Pause menu.** Esc or P (Guide, or Back + Start, on a controller) pauses the game and opens a menu. Up and
+down pick a row, left and right change its value, Enter or A switches it, and Esc or B resumes; the left
+stick and the D-pad move through it too. From it you can:
+
+- change the Ocarina of Time, Majora's Mask and Twilight Princess options above (the versions that have them),
+  at once;
+- change the volume;
+- change the resolution, anti-aliasing, 16:9 and 60 FPS (with the GPU renderer), the renderer (from
+  the next launch) and full screen;
+- save or load a state in slots 1 to 4, take a screenshot, change the buttons, turn rumble on or off,
+  see the controls, reset (press twice) or quit.
+
+What you change there is saved to the settings file, the same one the library's Settings window uses.
 
 ### Trading with yourself (Game Boy, Game Boy Color, Game Boy Advance)
 
@@ -312,12 +559,16 @@ toolbox) builds it into `third_party/`, and `install.sh` picks that up.
 <details>
 <summary><b>What's in the source</b></summary>
 
-- `core/` the emulators, in C11: `gb`, `gba`, `n3ds` (3DS), `dispatch.c` (picks one per game), and
-  `retro/host.c` (runs Azahar's libretro build). Built into `build/libsparkcore.so` and
-  `build/libspark3ds.so` (`sparkcore.dll` and `spark3ds.dll` on Windows).
+- `core/` the emulators, in C11: `gb`, `gba`, `n3ds` (3DS), `n64`, `gc` (GameCube, early), `dispatch.c` (picks one per game), and
+  `retro/host.c` (runs Azahar's libretro build). Built into `build/libsparkcore.so`,
+  `build/libspark3ds.so`, `build/libspark64.so` and `build/libsparkgc.so` (`sparkcore.dll`, `spark3ds.dll`,
+  `spark64.dll` and `sparkgc.dll` on Windows).
 - `frontend/sparkplay/` the Python app: `library.py` (the library window), `player.py` (Game Boy and GBA
-  windows), `player3ds_spark.py` (3DS on our emulator), `player3ds.py` (3DS on Azahar's).
-- `tests/` the Game Boy and GBA checks, and the 3DS emulator's unit tests and tools.
+  windows), `player3ds_spark.py` (3DS on our emulator), `player3ds.py` (3DS on Azahar's), `player64.py`
+  (N64), `playergc.py` (GameCube), `settings_panel.py` (the Settings window), `rando/` and
+  `seed_panel.py` (seeds, and the window that makes them).
+- `tests/` the Game Boy and GBA checks, the 3DS and N64 emulators' unit tests and tools, and the
+  randomizer tests (`python3 -m unittest discover -s tests/randomizer`, with `PYTHONPATH=frontend`).
 - `packaging/` the Linux menu entry and icons, the Windows build, and the pinned downloads
   (`downloads.env`).
 - `install.sh` the Linux installer.
@@ -330,7 +581,10 @@ toolbox) builds it into `third_party/`, and `install.sh` picks that up.
 - **SDL3** (zlib) for windows, sound and controllers.
 - The 3DS font is drawn from **Noto Sans** and **Noto Sans CJK** (SIL Open Font License 1.1).
 - The AAC tables come from the ISO/IEC 14496-3 standard, through the public-domain **JAAD** decoder.
-- The checks use the **Blargg**, **Mooneye**, **dmg-acid2** and **cgb-acid2** test ROMs.
+- The checks use the **Blargg**, **Mooneye**, **dmg-acid2** and **cgb-acid2** test ROMs, and Dillon's N64
+  CPU tests.
+- The **Twilight Princess Randomizer**'s generator and the **Wind Waker Randomizer** (both MIT) are where much of what
+  seeds know about those two games comes from.
 
 [THIRD-PARTY.md](THIRD-PARTY.md) has the details and licenses.
 

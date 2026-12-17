@@ -3,3 +3,4 @@ tests/roms/
 __pycache__/
 *.pyc
 third_party/
+tests/n64/rdp/out_*

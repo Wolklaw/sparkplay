@@ -7,6 +7,7 @@ own widgets.py imports from it, adds its Mark (a MarkBase subclass with the glyp
 else only it uses, and may override IconButton._shape_extra for icons only it draws."""
 
 import random
+import re
 from typing import Any, Callable, List, Optional, Tuple
 
 import tkinter as tk
@@ -19,7 +20,44 @@ T = {
     "dim": "#3b6460", "accent": "#3de8c8", "accent_hov": "#8cf5e2", "on_accent": "#02130f",
     "pink": "#ff4d8d", "gold": "#f4c95d", "ch_a": "#ff2e88", "ch_b": "#22d8ff",
     "out_bg": "#020807", "tile": "#0b1a1c",
+    "danger": "#1a0a12", "danger_line": "#4b1c34", "danger_hov": "#2a0f1c",
 }
+
+# What else a look is made of. An app with more than one (Temple of Time) changes T and this, then builds its
+# windows again.
+LOOK = {"slip": True,       # the fault: the two channels out of register, and the tears
+        "caps": True}       # buttons and chips in capitals
+
+
+def cased(text: str) -> str:
+    return text.upper() if LOOK["caps"] else text
+
+
+_STAYS = ("GPU", "FPS", "USA", "BIOS", "GBA")
+_NAMES = ("Ocarina of Time", "Majora's Mask", "The Wind Waker", "Twilight Princess", "Master Quest", "Zelda", "GameCube",
+          "Nintendo", "Esc")
+
+
+def calm(text: str) -> str:
+    """What's written in capitals, in a look without them: all of it, or what's before a dot (READY  ·  4 games)."""
+    text, dot, rest = text.partition("  ·  ")
+    if LOOK["caps"] or not text.isupper():
+        return text + dot + rest
+    first = [True]
+
+    def word(m):
+        w, head = m.group(), first[0]
+        first[0] = False
+        if w == "A" and not head:
+            return "a"
+        if len(w) < 2 or not w.isupper() or w in _STAYS:
+            return w
+        return w.capitalize() if head else w.lower()
+
+    out = re.sub(r"[^\W\d_]+(?:'[^\W\d_]+)?", word, text)
+    for n in _NAMES:
+        out = re.sub(rf"\b{n}\b", n, out, flags=re.I)
+    return out + dot + rest
 
 
 MONO_FAMILIES = ("Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Hack", "Noto Sans Mono",
@@ -45,7 +83,7 @@ class Glitch:
     every event. Off when the desktop asks for no animation; the static split stays."""
 
     def __init__(self, root: tk.Misc, enabled: bool):
-        self.root, self.enabled = root, enabled
+        self.root, self.enabled = root, enabled and LOOK["slip"]
         self.targets: List[Any] = []
         self._loop: Optional[str] = None
 
@@ -103,8 +141,9 @@ class MarkBase(tk.Canvas):
         def shape(offset, colour):
             self.shape(offset, colour, k, width)
 
-        shape(a, T["ch_a"])
-        shape(b, T["ch_b"])
+        if LOOK["slip"]:
+            shape(a, T["ch_a"])
+            shape(b, T["ch_b"])
         shape(c, T["accent"])
         for y0, h, colour in bars:
             self.create_rectangle(1, y0, s - 1, y0 + h, fill=colour, stipple="gray50", width=0)
@@ -119,7 +158,7 @@ class MarkBase(tk.Canvas):
             self._root().after(130, lambda: None if self.running else self.draw())
 
     def burst(self, strong: bool = False):
-        if self.running:
+        if self.running or not LOOK["slip"]:
             return
         self.running = True
         frames = [((random.uniform(-5, -2), random.uniform(-1, 1)),
@@ -146,14 +185,15 @@ class GlitchText(tk.Canvas):
     """Text with the magenta/cyan ghosts always slightly out of register; tears on burst."""
 
     def __init__(self, parent: tk.Misc, text: str, font: tkfont.Font, bg: str,
-                 fg: str = T["text"], split: int = 2):
-        self.font, self.text, self.fg, self.split = font, text, fg, split
+                 fg: Optional[str] = None, split: int = 2):
+        self.font, self.text, self.fg, self.split = font, text, fg or T["text"], split
         self.pad = 4 + split
         super().__init__(parent, bg=bg, highlightthickness=0, bd=0)
         self.running = False
-        self.set_text(text, fg)
+        self.set_text(text)
 
     def set_text(self, text: str, fg: Optional[str] = None):
+        text = calm(text)
         self.text = text
         if fg:
             self.fg = fg
@@ -165,7 +205,7 @@ class GlitchText(tk.Canvas):
     def draw(self, jitter: float = 0.0, bars=(), dy: int = 0):
         self.delete("all")
         d = self.split + abs(jitter)
-        for colour, sign in ((T["ch_a"], -1), (T["ch_b"], 1)):
+        for colour, sign in ((T["ch_a"], -1), (T["ch_b"], 1)) if LOOK["slip"] else ():
             self.create_text(self.pad + sign * d, self.h / 2 + dy, text=self.text, anchor="w",
                              font=self.font, fill=colour)
         self.create_text(self.pad + jitter, self.h / 2 + dy, text=self.text, anchor="w",
@@ -174,7 +214,7 @@ class GlitchText(tk.Canvas):
             self.create_rectangle(x0, y0, x1, y0 + hh, fill=colour, stipple="gray25", width=0)
 
     def burst(self, strong: bool = False):
-        if self.running or not self.winfo_exists():
+        if self.running or not LOOK["slip"] or not self.winfo_exists():
             return
         self.running = True
         count = 9 if strong else 6
@@ -200,9 +240,9 @@ class WolkButton(tk.Frame):
     """Sharp button; on hover and focus its edges split into the magenta/cyan channels."""
 
     STYLES = {   # idle bg, fg, border, hover bg
-        "primary": (T["accent"], T["on_accent"], T["accent"], T["accent_hov"]),
-        "ghost": (T["panel2"], T["text"], T["line2"], T["hover"]),
-        "danger": ("#1a0a12", T["pink"], "#4b1c34", "#2a0f1c"),
+        "primary": ("accent", "on_accent", "accent", "accent_hov"),
+        "ghost": ("panel2", "text", "line2", "hover"),
+        "danger": ("danger", "pink", "danger_line", "danger_hov"),
     }
 
     def __init__(self, parent: tk.Misc, text: str, command: Callable[[], None], font,
@@ -210,14 +250,14 @@ class WolkButton(tk.Frame):
         self.pbg = parent.cget("bg")
         super().__init__(parent, bg=self.pbg)
         self.command, self.enabled, self.variant = command, True, variant
-        self.bg_idle, self.fg_idle, self.border_idle, self.bg_hover = self.STYLES[variant]
+        self.bg_idle, self.fg_idle, self.border_idle, self.bg_hover = (T[c] for c in self.STYLES[variant])
         self.lbar = tk.Frame(self, bg=self.pbg, width=3)
         self.rbar = tk.Frame(self, bg=self.pbg, width=3)
         self.lbar.pack(side="left", fill="y")
         self.rbar.pack(side="right", fill="y")
         self.box = tk.Frame(self, bg=self.border_idle, padx=1, pady=1)
         self.box.pack(side="left", fill="both", expand=True)
-        self.label = tk.Label(self.box, text=text.upper(), bg=self.bg_idle, fg=self.fg_idle,
+        self.label = tk.Label(self.box, text=cased(text), bg=self.bg_idle, fg=self.fg_idle,
                               font=font, padx=padx, pady=pady, cursor="hand2", takefocus=1,
                               highlightthickness=0)
         self.label.pack(fill="both", expand=True)
@@ -233,8 +273,9 @@ class WolkButton(tk.Frame):
     def _enter(self, _e=None):
         if not self.enabled:
             return
-        self.lbar.config(bg=T["ch_a"])
-        self.rbar.config(bg=T["ch_b"])
+        if LOOK["slip"]:
+            self.lbar.config(bg=T["ch_a"])
+            self.rbar.config(bg=T["ch_b"])
         self.box.config(bg=T["pink"] if self.variant == "danger" else T["accent"])
         self.label.config(bg=self.bg_hover)
 
@@ -254,7 +295,7 @@ class WolkButton(tk.Frame):
             self.command()
 
     def set_text(self, text: str):
-        self.label.config(text=text.upper())
+        self.label.config(text=cased(text))
 
     def set_enabled(self, on: bool):
         self.enabled = on
@@ -275,7 +316,7 @@ class Segmented(tk.Frame):
         super().__init__(parent, bg=T["line2"], padx=1, pady=1)
         self.value, self.command, self.labels = value, command, {}
         for i, (text, val) in enumerate(options):
-            label = tk.Label(self, text=text, font=font, padx=10, pady=4, cursor="hand2")
+            label = tk.Label(self, text=calm(text), font=font, padx=10, pady=4, cursor="hand2")
             label.grid(row=0, column=i, padx=(0 if i == 0 else 1, 0))
             label.bind("<ButtonRelease-1>", lambda _e, v=val: self.set(v, fire=True))
             label.bind("<Enter>", lambda _e, v=val: self._hover(v, True))
@@ -283,13 +324,16 @@ class Segmented(tk.Frame):
             self.labels[val] = label
         self._paint()
 
+    def on(self, val: str) -> bool:
+        return val == self.value
+
     def _hover(self, val: str, on: bool):
-        if val != self.value:
+        if not self.on(val):
             self.labels[val].config(bg=T["hover"] if on else T["panel"])
 
     def _paint(self):
         for val, label in self.labels.items():
-            on = val == self.value
+            on = self.on(val)
             label.config(bg=T["accent"] if on else T["panel"],
                          fg=T["on_accent"] if on else T["muted"])
 
@@ -298,6 +342,18 @@ class Segmented(tk.Frame):
         self._paint()
         if fire:
             self.command(val)
+
+
+class Toggles(Segmented):
+    """Pills that go on and off by themselves; one at least stays on. Its value is the list of those on."""
+
+    def on(self, val: str) -> bool:
+        return val in self.value
+
+    def set(self, val: str, fire: bool = False):
+        now = [v for v in self.labels if (v in self.value) != (v == val)]
+        if now:
+            super().set(now, fire)
 
 
 class Strip(tk.Canvas):
@@ -317,11 +373,16 @@ class Strip(tk.Canvas):
         width = max(1, self.winfo_width())
         end = int(width * max(0.0, min(1.0, self.fraction)))
         height = int(self.cget("height"))
+        if not LOOK["slip"]:
+            self.create_rectangle(0, 0, end, height, fill=T["accent"], width=0)
+            return
         for x in range(0, end, 4):
             colour = mix(T["accent"], T["pink"], ((x + self.shift) % width) / width)
             self.create_rectangle(x, 0, min(end, x + 4), height, fill=colour, width=0)
 
     def burst(self, strong: bool = False):
+        if not LOOK["slip"]:
+            return
         self.draw(shift=random.randint(0, 400))
         self._root().after(160, lambda: self.draw(shift=0) if self.winfo_exists() else None)
 
@@ -351,12 +412,13 @@ class GlitchPanel(tk.Frame):
             self._rest()
 
     def _rest(self):
-        self.lbar.config(bg=T["ch_a"] if self.slipped else self.pbg)
-        self.rbar.config(bg=T["ch_b"] if self.slipped else self.pbg)
+        slip = self.slipped and LOOK["slip"]
+        self.lbar.config(bg=T["ch_a"] if slip else self.pbg)
+        self.rbar.config(bg=T["ch_b"] if slip else self.pbg)
         self.edge.config(bg=T["pink"] if self.slipped else T["line"])
 
     def burst(self, strong: bool = False):
-        if self.running or not self.winfo_exists():
+        if self.running or not LOOK["slip"] or not self.winfo_exists():
             return
         self.running = True
         count = 8 if strong else 5
@@ -393,7 +455,7 @@ class Toggle(tk.Label):
 
     def _paint(self, hover: bool = False):
         on = self.value
-        self.config(text=("■ " if on else "□ ") + self.text.upper(),
+        self.config(text=("■ " if on else "□ ") + cased(self.text),
                     bg=T["hover"] if hover else T["panel"],
                     fg=T["accent"] if on else T["muted"],
                     highlightbackground=T["line2"] if on else T["line"])
@@ -460,7 +522,7 @@ class IconButton(tk.Canvas):
             self.create_rectangle(0, 0, s - 1, s - 1, fill=T["hover"] if self.hover else self.pbg,
                                   outline=T["line2"] if self.hover else "")
             main = T["text"] if self.enabled else T["dim"]
-        if self.hover:
+        if self.hover and LOOK["slip"]:
             self._shape(-2, T["ch_a"])
             self._shape(2, T["ch_b"])
         self._shape(0, main)
@@ -631,7 +693,7 @@ class Seek(tk.Canvas):
         self.create_rectangle(pad, mid - track // 2, x_end, mid + (track + 1) // 2,
                               fill=T["accent"], outline="")
         knob = max(3, h // 4)
-        if self.hover or self.dragging:
+        if (self.hover or self.dragging) and LOOK["slip"]:
             self.create_rectangle(x_end - knob - 2, mid - knob, x_end + knob - 2, mid + knob,
                                   fill=T["ch_a"], outline="")
             self.create_rectangle(x_end - knob + 2, mid - knob, x_end + knob + 2, mid + knob,

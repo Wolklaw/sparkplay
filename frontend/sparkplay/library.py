@@ -16,14 +16,21 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox
 
-from . import APP_NAME, VERSION, core, n3ds, paths, retro
+from . import APP_NAME, TEMPLE, VERSION, core, core64, coregc, gcsys, n3ds, n64, paths, retro, seed_panel
+from .rando import net, seed as seeds, start
+from .scroll import Scrollbar
 from .shared_widgets import (T, MONO_FAMILIES, Glitch, GlitchPanel, GlitchText, MarkBase,
-                             Segmented, Strip, Toggle, WolkButton)
+                             Segmented, Strip, WolkButton, calm)
+from .together import JoinPanel, Together
 
-SYSTEM_LABEL = {core.GB: "GB", core.GBC: "GBC", core.GBA: "GBA", n3ds.N3DS: "3DS"}
+SEED = 7                # a seed of our own randomizer's (rando/), among the games
+SYSTEM_LABEL = {core.GB: "GB", core.GBC: "GBC", core.GBA: "GBA", n3ds.N3DS: "3DS",
+                n64.N64: "N64", gcsys.GC: "GC", SEED: "SEED"}
 SYSTEM_NAME = {core.GB: "GAME BOY", core.GBC: "GAME BOY COLOR", core.GBA: "GAME BOY ADVANCE",
-               n3ds.N3DS: "3DS  ·  RUNS AS NEW 3DS XL"}
-SCAN_EXTS = core.ROM_EXTS + (".zip",) + n3ds.EXTS
+               n3ds.N3DS: "3DS  ·  RUNS AS NEW 3DS XL", n64.N64: "NINTENDO 64",
+               gcsys.GC: "GAMECUBE  ·  " + gcsys.EARLY, SEED: "RANDOMIZER SEED"}
+SCAN_EXTS = core.ROM_EXTS + (".zip",) + n3ds.EXTS + n64.EXTS + gcsys.EXTS + (seeds.EXT,)
+N64_SAVES = (".eep", ".sra", ".fla")
 
 
 class Mark(MarkBase):
@@ -82,6 +89,16 @@ class Game:
         self.info = info or {}
 
 
+def seed_game(path: str) -> Game:
+    g = Game(path, SEED)
+    try:
+        g.info["seed"] = seeds.read(path)
+        g.name = g.info["seed"].name or g.name
+    except (OSError, ValueError) as e:
+        g.info["problem"] = f"Can't be read: {getattr(e, 'strerror', None) or e}."
+    return g
+
+
 def scan(dirs: List[str]) -> List[Game]:
     seen, out = set(), []
     for d in dirs:
@@ -94,11 +111,27 @@ def scan(dirs: List[str]) -> List[Game]:
                 real = os.path.realpath(path)
                 if real in seen:
                     continue
+                if start.is_seed_path(path):
+                    seen.add(real)
+                    out.append(seed_game(path))
+                    continue
                 if n3ds.is_3ds_path(path):
                     info = n3ds.sniff(path)
                     if info:
                         seen.add(real)
                         out.append(Game(path, n3ds.N3DS, info))
+                    continue
+                if n64.is_n64_path(path):
+                    info = n64.sniff(path)
+                    if info:
+                        seen.add(real)
+                        out.append(Game(path, n64.N64, info))
+                    continue
+                if gcsys.is_gc_path(path):
+                    info = gcsys.sniff(path)
+                    if info:
+                        seen.add(real)
+                        out.append(Game(path, gcsys.GC, info))
                     continue
                 system = core.sniff_system(path)
                 if system:
@@ -130,6 +163,8 @@ class Library:
         self.slot = 1
         self.p2_slot = 2
         self.procs: List[subprocess.Popen] = []
+        self.fitted = 0         # the tallest the window has had to be
+        self.fitting = None
 
         root.title(APP_NAME)
         root.configure(bg=T["bg"])
@@ -138,6 +173,7 @@ class Library:
         self.glitch = Glitch(root, not reduced_motion())
         self._build()
         self.rescan()
+        root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(500, self._watch)
 
     # ── layout ──
@@ -157,6 +193,7 @@ class Library:
             side="right", padx=(0, round(8 * s)))
         WolkButton(head, "Rescan", self.rescan, self.f_label).pack(side="right",
                                                                      padx=(0, round(8 * s)))
+        WolkButton(head, "Join a seed", self.join_seed, self.f_label).pack(side="right", padx=(0, round(8 * s)))
         self.strip = Strip(r)
         self.strip.pack(fill="x", padx=pad)
 
@@ -174,7 +211,7 @@ class Library:
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_: self.refilter())
         box = tk.Frame(bar, bg=T["line2"], padx=1, pady=1)
-        box.pack(side="left", fill="x", expand=True)
+        box.pack(fill="x")
         entry = tk.Entry(box, textvariable=self.search, bg=T["panel"], fg=T["text"],
                          insertbackground=T["accent"], relief="flat", font=self.f_body,
                          highlightthickness=0)
@@ -182,8 +219,10 @@ class Library:
         entry.bind("<Down>", lambda _e: self._move(1))
         entry.bind("<Return>", lambda _e: self.play())
         self.filter = Segmented(bar, [("ALL", "all"), ("GB", "gb"), ("GBC", "gbc"),
-                                      ("GBA", "gba"), ("3DS", "3ds")], "all", self._set_filter, self.f_label)
-        self.filter.pack(side="right", padx=(round(8 * s), 0))
+                                      ("GBA", "gba"), ("3DS", "3ds"), ("N64", "n64"), ("GC", "gc"),
+                                      ("SEEDS", "seed")],
+                                 "all", self._set_filter, self.f_label)
+        self.filter.pack(anchor="w", pady=(round(8 * s), 0))
         listbox_edge = tk.Frame(left, bg=T["line"], padx=1, pady=1)
         listbox_edge.pack(fill="both", expand=True)
         self.list = tk.Listbox(listbox_edge, bg=T["panel"], fg=T["text"], font=self.f_body,
@@ -191,9 +230,7 @@ class Library:
                                activestyle="none", relief="flat", highlightthickness=0,
                                borderwidth=0, exportselection=False)
         self.list.pack(side="left", fill="both", expand=True)
-        sb = tk.Scrollbar(listbox_edge, command=self.list.yview, bg=T["panel2"],
-                          troughcolor=T["panel"], activebackground=T["line2"],
-                          relief="flat", borderwidth=0, highlightthickness=0)
+        sb = Scrollbar(listbox_edge, self.list.yview, s)
         sb.pack(side="right", fill="y")
         self.list.config(yscrollcommand=sb.set)
         self.list.bind("<<ListboxSelect>>", lambda _e: self.show())
@@ -234,11 +271,23 @@ class Library:
                                   anchor="w", justify="left")
         self.play_hint.pack(fill="x", padx=ip, pady=(round(4 * s), 0))
 
-        self.l_link = self._label(inner, "LINK CABLE", ip)
-        self.link_desc = tk.Label(inner, text="", bg=T["panel"], fg=T["muted"],
+        # the games seeds can be made of
+        self.rando = tk.Frame(inner, bg=T["panel"])
+        self.l_rando = tk.Label(self.rando, text="RANDOMIZER", bg=T["panel"], fg=T["dim"],
+                                font=self.f_label, anchor="w")
+        self.l_rando.pack(fill="x", pady=(round(18 * s), round(6 * s)))
+        self.rando_desc = tk.Label(self.rando, text="", bg=T["panel"], fg=T["muted"],
+                                   font=self.f_small, anchor="w", justify="left")
+        self.rando_desc.pack(fill="x")
+        self.seed_btn = WolkButton(self.rando, "Make a seed", self.make_seed, self.f_label)
+
+        self.link = tk.Frame(inner, bg=T["panel"])
+        self.link.pack(fill="x")
+        self.l_link = self._label(self.link, "LINK CABLE", ip)
+        self.link_desc = tk.Label(self.link, text="", bg=T["panel"], fg=T["muted"],
                                   font=self.f_small, anchor="w", justify="left")
         self.link_desc.pack(fill="x", padx=ip)
-        row = tk.Frame(inner, bg=T["panel"])
+        row = tk.Frame(self.link, bg=T["panel"])
         row.pack(fill="x", padx=ip, pady=(round(8 * s), 0))
         tk.Label(row, text="PLAYER 2", bg=T["panel"], fg=T["muted"],
                  font=self.f_label).pack(side="left")
@@ -253,7 +302,7 @@ class Library:
         self.p2_menu["menu"].config(bg=T["panel2"], fg=T["text"], activebackground=T["hover"],
                                     activeforeground=T["accent"], font=self.f_small)
         self.p2_menu.pack(side="left", fill="x", expand=True, padx=(round(8 * s), 0))
-        row = tk.Frame(inner, bg=T["panel"])
+        row = tk.Frame(self.link, bg=T["panel"])
         row.pack(fill="x", padx=ip, pady=(round(6 * s), 0))
         self.l_p2_save = tk.Label(row, text="SAVE", bg=T["panel"], fg=T["muted"],
                                   font=self.f_label)
@@ -263,9 +312,11 @@ class Library:
         self.p2_slots.pack(side="left", padx=(round(8 * s), 0))
         self.link_btn = WolkButton(row, "Play linked", self.play_linked, self.f_label)
         self.link_btn.pack(side="right")
+        self.together = Together(inner, self)       # in its place for a seed
 
         foot = tk.Frame(r, bg=T["bg"])
-        foot.pack(fill="x", padx=pad, pady=round(10 * s))
+        # given its room before the body, so a short window cuts that off instead
+        foot.pack(side="bottom", fill="x", padx=pad, pady=round(10 * s), before=body)
         self.status = tk.Label(foot, text="", bg=T["bg"], fg=T["muted"], font=self.f_small,
                                anchor="w")
         self.status.pack(side="left", fill="x", expand=True)
@@ -274,23 +325,27 @@ class Library:
         self.glitch.add(self.title, self.mark, self.strip)
 
     def _label(self, parent, text, ip):
-        label = tk.Label(parent, text=text, bg=T["panel"], fg=T["dim"], font=self.f_label,
+        label = tk.Label(parent, text=calm(text), bg=T["panel"], fg=T["dim"], font=self.f_label,
                          anchor="w")
         label.pack(fill="x", padx=ip, pady=(round(18 * self.scale), round(6 * self.scale)))
         return label
 
     def _wrap(self, e):
         w = max(100, e.width - round(32 * self.scale))
-        for label in (self.d_name, self.d_file, self.d_save, self.play_hint, self.link_desc):
+        for label in (self.d_name, self.d_file, self.d_save, self.play_hint, self.link_desc,
+                      self.rando_desc):
             label.config(wraplength=w)
 
     # ── data ──
-    def rescan(self):
+    def rescan(self, select: Optional[str] = None):
+        """Reads the game folders again; select picks that game in the list afterwards."""
         dirs = self.settings["rom_dirs"]
         for d in dirs:
             if os.path.abspath(os.path.expanduser(d)) == paths.DEFAULT_ROMS:
                 os.makedirs(paths.DEFAULT_ROMS, exist_ok=True)
-        self.games = scan(dirs)
+        # seeds the randomizer made show up even when their folder isn't in the list
+        extra = [paths.RANDOMIZED] if os.path.isdir(paths.RANDOMIZED) else []
+        self.games = scan(dirs + extra)
         names = [g.name for g in self.games]
         menu = self.p2_menu["menu"]
         menu.delete(0, "end")
@@ -299,7 +354,7 @@ class Library:
             menu.add_command(label=f"{SYSTEM_LABEL[g.system]:4} {g.name}",
                              command=lambda p=g.path: self.p2.set(p))
         self.p2.set("")
-        self.refilter()
+        self.refilter(select)
         shown = ", ".join(d.replace(paths.HOME, "~") for d in dirs) or "no folders"
         self.set_status(f"● {len(names)} GAMES  ·  {shown}")
         self.glitch.now()
@@ -308,10 +363,10 @@ class Library:
         g = next((g for g in self.games if g.path == self.p2.get()), None)
         self.p2_shown.set(g.name if g else "Same game")
 
-    def refilter(self):
+    def refilter(self, select: Optional[str] = None):
         q = self.search.get().strip().lower()
         want = {"gb": core.GB, "gbc": core.GBC, "gba": core.GBA,
-                "3ds": n3ds.N3DS}.get(self.filter_system)
+                "3ds": n3ds.N3DS, "n64": n64.N64, "gc": gcsys.GC, "seed": SEED}.get(self.filter_system)
         recent = self.settings.get("recent", {})
         self.shown = [g for g in self.games
                       if (not q or q in g.name.lower()) and (want is None or g.system == want)]
@@ -321,6 +376,10 @@ class Library:
         if self.shown:
             last = max(self.shown, key=lambda g: recent.get(g.path, 0))
             i = self.shown.index(last) if recent.get(last.path) else 0
+            if select:
+                real = os.path.realpath(select)
+                i = next((j for j, g in enumerate(self.shown)
+                          if os.path.realpath(g.path) == real), i)
             self.list.selection_set(i)
             self.list.see(i)
         self.show()
@@ -351,20 +410,46 @@ class Library:
     def _set_p2_slot(self, val):
         self.p2_slot = int(val)
 
+    def _fit(self):
+        """Make the window tall enough for the game's side of it: how much that takes depends on
+        the font. Only when it takes more than before, so a window made smaller stays so."""
+        self.fitting = None
+        r = self.root
+        need = r.winfo_reqheight()
+        if need <= self.fitted or r.state() != "normal":
+            return
+        self.fitted = need
+        need = min(need, r.winfo_screenheight() - round(90 * self.scale))
+        if need > r.winfo_height():
+            r.geometry(f"{r.winfo_width()}x{need}")
+
     def show(self):
+        if self.fitting is None:
+            self.fitting = self.root.after(120, self._fit)
         g = self.current()
         on = g is not None
         self.play_btn.set_enabled(on)
         self.link_btn.set_enabled(on)
+        seed = g.info.get("seed") if g and g.system == SEED else None
+        if g and g.system == SEED:
+            self.link.pack_forget()
+        else:
+            self.link.pack(fill="x")
+        if self.together.show(seed, self.slot):
+            self.together.pack(fill="x", padx=round(16 * self.scale))
+        else:
+            self.together.pack_forget()
         if not g:
+            self.rando.pack_forget()
             self.d_system.config(text="")
             if self.games:
                 self.d_name.config(text="Nothing matches.")
                 self.d_file.config(text="")
             else:
                 self.d_name.config(text="No games yet.")
-                self.d_file.config(text="Put .gb, .gbc, .gba (or .zip) or decrypted 3DS "
-                                   ".3ds, .cci, .cxi, .3dsx files in "
+                self.d_file.config(text="Put .gb, .gbc, .gba (or .zip), N64 .z64, .n64, "
+                                   ".v64, GameCube .rvz, .iso, .gcm, .wia (and Twilight Princess .patch seeds) or "
+                                   "decrypted 3DS .3ds, .cci, .cxi, .3dsx files in "
                                    + paths.DEFAULT_ROMS.replace(paths.HOME, "~")
                                    + ", or add a folder.")
             self.d_save.config(text="")
@@ -372,12 +457,24 @@ class Library:
         self.d_system.config(text=SYSTEM_NAME[g.system])
         self.d_name.config(text=g.name)
         self.d_file.config(text=g.path.replace(paths.HOME, "~"))
+        if g.system not in (n64.N64, gcsys.GC):
+            self.rando.pack_forget()
         if g.system == n3ds.N3DS:
             self._show_3ds(g)
+            return
+        if g.system == n64.N64:
+            self._show_n64(g)
+            return
+        if g.system == gcsys.GC:
+            self._show_gc(g)
+            return
+        if g.system == SEED:
+            self._show_seed(g)
             return
         self.l_save.config(text="SAVE")
         self.l_p2_save.config(text="SAVE")
         self.import_btn.set_enabled(True)
+        self.import_btn.set_text("Import .sav")
         self.play_hint.config(text="Press Play again for another window with its own save slot.",
                               fg=T["dim"])
         self.l_link.config(text="LINK CABLE")
@@ -435,8 +532,150 @@ class Library:
                               "another console and press Play again.",
                               fg=T["pink"] if problem else T["dim"])
 
+    def _show_gc(self, g: Game):
+        """GameCube: each slot is a memory card, and each game has its own."""
+        self.l_save.config(text="MEMORY CARD")
+        self.l_p2_save.config(text="MEMORY CARD")
+        self.import_btn.set_enabled(False)
+        self.l_link.config(text="LINK")
+        self.link_desc.config(text="GameCube games don't link. Press Play again for another "
+                              "window.")
+        self.link_btn.set_text("Play linked")
+        self.link_btn.set_enabled(False)
+        info = g.info
+        lines = [f"ID  {info.get('id', '?')}  {info.get('region', '')}"]
+        for i in range(1, 5):
+            p = paths.gc_card_path(g.path, i)
+            if os.path.exists(p):
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
+                lines.append(f"{i}  card     {when}")
+            elif i == self.slot:
+                lines.append(f"{i}  new card")
+        self.d_save.config(text="\n".join(lines))
+        ok = coregc.available()
+        self.play_btn.set_enabled(ok)
+        if not ok:
+            hint = "The GameCube core isn't built in this copy. Run the installer again."
+        elif info.get("seed"):
+            hint = "A randomized Twilight Princess. Your own disc has to be in the library too."
+        elif start.game_of(info):
+            hint = "Still new: save often. Save states work too (F1-F4)."
+        else:
+            hint = ("Twilight Princess and The Wind Waker are the GameCube games Spark Play is made for. "
+                    "Others may not run properly.")
+        self.play_hint.config(text=hint, fg=T["dim"] if ok else T["pink"])
+        self._show_rando(start.game_of(info) if ok else None)
+
+    def _show_seed(self, g: Game):
+        """A seed: played on the player's own copy of the game, which stays as it is."""
+        self.l_save.config(text=calm("SAVE"))
+        self.import_btn.set_enabled(False)
+        seed, problem = g.info.get("seed"), g.info.get("problem")
+        lines = []
+        if seed:
+            self.d_system.config(text=SYSTEM_NAME[SEED] + "  ·  " + ", ".join(dict.fromkeys(
+                seeds.GAMES[w.game].upper() for w in seed.worlds)))
+            total = sum(len(w.places) for w in seed.worlds)
+            for i in range(1, 5):
+                found = seeds.Found.for_slot(seed, i)
+                found.read()
+                if found.order:
+                    lines.append(f"{i}  {len(found.order):>3} of {total} places found")
+                elif i == self.slot:
+                    lines.append(f"{i}  not started")
+            game = seed.worlds[net.world_of(seed, self.slot)].game
+            if not start.can_play(game):
+                problem = f"This version doesn't play {seeds.GAMES[game]} seeds yet."
+            elif not any(start.is_for(game, x.info) for x in self.games if x.system != SEED):
+                problem = f"It's played on {start.NEEDS[game]}: add yours {'under Play' if TEMPLE else 'to the library'}."
+            elif start.no_core(game):
+                problem = f"The {start.no_core(game)} core isn't built in this copy. Run the installer again."
+        self.d_save.config(text="\n".join(lines))
+        self.play_btn.set_enabled(problem is None)
+        self.play_hint.config(text=problem or "Played on your own copy of the game, which stays as it is. Its saves "
+                              "are its own.", fg=T["pink"] if problem else T["dim"])
+
+    def _show_rando(self, game: Optional[str], hint: Optional[str] = None):
+        """The RANDOMIZER part: a button for a game seeds can be made of, or why this copy can't."""
+        if not game and not hint:
+            self.rando.pack_forget()
+            return
+        self.rando_desc.config(text="Mixes up where everything in the game is. A seed is a small file, played on "
+                               "your own copy, which stays as it is." if game else hint)
+        if game:
+            self.seed_btn.pack(anchor="w", pady=(round(8 * self.scale), 0))
+        else:
+            self.seed_btn.pack_forget()
+        self.rando.pack(fill="x", padx=round(16 * self.scale), after=self.play_hint)
+
+    def _show_n64(self, g: Game):
+        """N64: the save is the cartridge's own chip (.eep, .sra or .fla, whichever it has)."""
+        self.l_save.config(text="SAVE")
+        self.l_p2_save.config(text="SAVE")
+        self.import_btn.set_enabled(True)
+        self.import_btn.set_text("Import save")
+        self.l_link.config(text="LINK CABLE")
+        self.link_desc.config(text="N64 games don't link. Press Play again for another window.")
+        self.link_btn.set_text("Play linked")
+        self.link_btn.set_enabled(False)
+        lines = []
+        for i in range(1, 5):
+            base = os.path.splitext(paths.save_path(g.path, i))[0]
+            found = [base + e for e in N64_SAVES if os.path.exists(base + e)]
+            if found:
+                st = os.stat(found[0])
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+                lines.append(f"{i}  {human_size(st.st_size):>7}  {when}")
+            elif i == self.slot:
+                lines.append(f"{i}  empty")
+        self.d_save.config(text="\n".join(lines))
+        ok = core64.available()
+        self.play_btn.set_enabled(ok)
+        self.play_hint.config(text="Press Play again for another window with its own save slot."
+                              if ok else "The N64 core isn't built in this copy. Run the "
+                              "installer again.", fg=T["dim"] if ok else T["pink"])
+        self._show_rando(start.game_of(g.info) if ok else None, start.not_for_seeds(g.info) if ok else None)
+
+    def make_seed(self):
+        g = self.current()
+        game = start.game_of(g.info) if g and g.system != SEED else None
+        if not game:
+            return
+        win = getattr(self, "seed_win", None)
+        if win is not None and win.winfo_exists():
+            if win.game == game:
+                win.lift()
+                win.focus_set()
+                return
+            win.close()
+        self.seed_win = seed_panel.SeedPanel(self, game)
+
+    def join_seed(self):
+        win = getattr(self, "join_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            win.focus_set()
+            return
+        self.join_win = JoinPanel(self)
+
+    def close(self):
+        here = self.together.joined()
+        if here and not messagebox.askyesno(
+                APP_NAME, f"{', '.join(here)} joined what you're hosting. Closing this window stops that. Close it?",
+                parent=self.root):
+            return
+        self.together.stop_all()
+        self.root.destroy()
+
+    def play_path(self, path: str):
+        """Starts a seed by its file."""
+        real = os.path.realpath(path)
+        g = next((x for x in self.games if os.path.realpath(x.path) == real), None)
+        if g:
+            self._launch([g.path, "--slots", str(self.slot)], [g])
+
     def set_status(self, text, bad=False):
-        self.status.config(text=text, fg=T["pink"] if bad else T["muted"])
+        self.status.config(text=calm(text), fg=T["pink"] if bad else T["muted"])
 
     # ── actions ──
     def _launch(self, args: List[str], games: List[Game]):
@@ -462,7 +701,7 @@ class Library:
             recent[g.path] = int(time.time())
         self.settings["recent"] = dict(sorted(recent.items(), key=lambda kv: -kv[1])[:200])
         try:
-            paths.save_settings(self.settings)
+            self.save_settings()
         except OSError:
             pass
         self.set_status(f"● PLAYING  {proc.game_names}")
@@ -481,7 +720,8 @@ class Library:
         if not g:
             return
         other = next((x for x in self.games if x.path == self.p2.get()), g)
-        fam = lambda s: {core.GBA: "gba", n3ds.N3DS: "3ds"}.get(s, "gb")
+        fam = lambda s: {core.GBA: "gba", n3ds.N3DS: "3ds", n64.N64: "n64",
+                         gcsys.GC: "gc", SEED: "seed"}.get(s, "gb")
         if fam(other.system) != fam(g.system):
             self.set_status("A 3DS game can only meet another 3DS game." if "3ds" in
                             (fam(g.system), fam(other.system)) else
@@ -505,6 +745,9 @@ class Library:
         except (OSError, ValueError):
             pass
 
+    def ready(self):
+        self.set_status(f"● {len(self.games)} GAMES")
+
     def _watch(self):
         for proc in list(self.procs):
             code = proc.poll()
@@ -520,8 +763,10 @@ class Library:
                 self.panel.burst(True)
             else:
                 running = len(self.procs)
-                self.set_status(f"● {running} RUNNING" if running else
-                                f"● {len(self.games)} GAMES")
+                if running:
+                    self.set_status(f"● {running} RUNNING")
+                else:
+                    self.ready()
             self.show()
         self.root.after(500, self._watch)
 
@@ -529,12 +774,23 @@ class Library:
         g = self.current()
         if not g:
             return
+        if g.system == SEED:
+            return
+        n64_game = g.system == n64.N64
+        types = ("*.eep *.sra *.fla" if n64_game else "*.sav *.srm *.sa1 *.dsv")
         src = filedialog.askopenfilename(parent=self.root, title="Import a save",
-                                         filetypes=[("Saves", "*.sav *.srm *.sa1 *.dsv"),
-                                                    ("All files", "*")])
+                                         filetypes=[("Saves", types), ("All files", "*")])
         if not src:
             return
         dst = paths.save_path(g.path, self.slot)
+        if n64_game:
+            ext = os.path.splitext(src)[1].lower()
+            if ext not in N64_SAVES:
+                self.set_status("An N64 save is a .eep, .sra or .fla file (the kind of chip "
+                                "the cartridge has).", bad=True)
+                self.panel.burst(True)
+                return
+            dst = os.path.splitext(dst)[0] + ext
         if os.path.exists(dst) and not messagebox.askyesno(
                 APP_NAME, f"Save {self.slot} of {g.name} already exists. Replace it?\n"
                 "The current one is kept in saves/backups.", parent=self.root):
@@ -560,100 +816,18 @@ class Library:
             return
         if d not in self.settings["rom_dirs"]:
             self.settings["rom_dirs"].append(d)
-            paths.save_settings(self.settings)
+            self.save_settings()
         self.rescan()
 
+    def save_settings(self):
+        """Writes the settings, keeping what a running game changed in its own menu."""
+        paths.refresh_player_keys(self.settings)
+        paths.save_settings(self.settings)
+
     def open_settings(self):
+        paths.refresh_player_keys(self.settings)
+        from .settings_panel import Settings
         Settings(self)
-
-
-class Settings(tk.Toplevel):
-    def __init__(self, lib: Library):
-        super().__init__(lib.root, bg=T["panel"])
-        self.lib = lib
-        s = lib.scale
-        ip = round(16 * s)
-        self.title("Spark Play settings")
-        self.transient(lib.root)
-        st = lib.settings
-
-        def label(text):
-            tk.Label(self, text=text, bg=T["panel"], fg=T["dim"], font=lib.f_label,
-                     anchor="w").pack(fill="x", padx=ip, pady=(ip, round(6 * s)))
-
-        label("GAME FOLDERS")
-        self.dirs = tk.Frame(self, bg=T["panel"])
-        self.dirs.pack(fill="x", padx=ip)
-        self._dirs()
-        label("GBA BIOS")
-        row = tk.Frame(self, bg=T["panel"])
-        row.pack(fill="x", padx=ip)
-        self.bios = tk.Label(row, bg=T["panel"], fg=T["text"], font=lib.f_small, anchor="w")
-        self.bios.pack(side="left", fill="x", expand=True)
-        WolkButton(row, "Clear", self._clear_bios, lib.f_label).pack(side="right")
-        WolkButton(row, "Choose", self._pick_bios, lib.f_label).pack(side="right",
-                                                                     padx=(0, round(6 * s)))
-        self._bios_text()
-        label("CONTROLS AND SOUND")
-        Toggle(self, "Pad: right button is A (Nintendo layout)", st.get("nintendo_buttons", True),
-               lambda v: self._set("nintendo_buttons", v), lib.f_label).pack(anchor="w", padx=ip)
-        Toggle(self, "Sound from every window, not just the active one",
-               st.get("audio_all_windows", False),
-               lambda v: self._set("audio_all_windows", v), lib.f_label).pack(
-            anchor="w", padx=ip, pady=(round(6 * s), 0))
-        Toggle(self, "3DS: Spark Play's own engine (off: Azahar's)",
-               st.get("3ds_engine", "spark") == "spark",
-               lambda v: self._set("3ds_engine", "spark" if v else "azahar"), lib.f_label).pack(
-            anchor="w", padx=ip, pady=(round(6 * s), 0))
-        tk.Label(self, text="Saves: " + paths.SAVES.replace(paths.HOME, "~"),
-                 bg=T["panel"], fg=T["dim"], font=lib.f_small, anchor="w").pack(
-            fill="x", padx=ip, pady=(ip, ip))
-
-    def _set(self, key, val):
-        self.lib.settings[key] = val
-        paths.save_settings(self.lib.settings)
-
-    def _dirs(self):
-        for w in self.dirs.winfo_children():
-            w.destroy()
-        lib = self.lib
-        for d in lib.settings["rom_dirs"]:
-            row = tk.Frame(self.dirs, bg=T["panel"])
-            row.pack(fill="x", pady=(0, round(4 * lib.scale)))
-            tk.Label(row, text=d.replace(paths.HOME, "~"), bg=T["panel"], fg=T["text"],
-                     font=lib.f_small, anchor="w").pack(side="left", fill="x", expand=True)
-            WolkButton(row, "Remove", lambda d=d: self._remove(d), lib.f_label,
-                       variant="danger").pack(side="right")
-
-    def _remove(self, d):
-        self.lib.settings["rom_dirs"].remove(d)
-        paths.save_settings(self.lib.settings)
-        self._dirs()
-        self.lib.rescan()
-
-    def _bios_text(self):
-        b = self.lib.settings.get("gba_bios")
-        self.bios.config(text=b.replace(paths.HOME, "~") if b else
-                         "Built-in replacement (a dump from your own GBA is more exact)")
-
-    def _pick_bios(self):
-        p = filedialog.askopenfilename(parent=self, title="GBA BIOS (16 KB)",
-                                       filetypes=[("BIOS", "*.bin *.rom *.bios"), ("All", "*")])
-        if not p:
-            return
-        if os.path.getsize(p) != 16384:
-            messagebox.showerror(APP_NAME, "A GBA BIOS is exactly 16 KB; this file isn't.",
-                                 parent=self)
-            return
-        os.makedirs(paths.BIOS_DIR, exist_ok=True)
-        dst = os.path.join(paths.BIOS_DIR, "gba_bios.bin")
-        shutil.copyfile(p, dst)
-        self._set("gba_bios", dst)
-        self._bios_text()
-
-    def _clear_bios(self):
-        self._set("gba_bios", "")
-        self._bios_text()
 
 
 def main() -> int:

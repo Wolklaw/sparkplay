@@ -86,14 +86,14 @@ if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notm
 }
 
 # Spark Play's own cores
-if (-not ((Test-Path build\sparkcore.dll) -and (Test-Path build\sparkretro.dll) -and (Test-Path build\spark3ds.dll))) {
+if (-not ((Test-Path build\sparkcore.dll) -and (Test-Path build\sparkretro.dll) -and (Test-Path build\spark3ds.dll) -and (Test-Path build\spark64.dll) -and (Test-Path build\sparkgc.dll))) {
     if (-not (Get-Command make -ErrorAction SilentlyContinue)) {
         throw "Build the cores first: make, from an MSYS2 MinGW x64 shell (or make TARGET=windows CC=x86_64-w64-mingw32-gcc on Linux)"
     }
     make TARGET=windows
     if ($LASTEXITCODE -ne 0) { throw "make failed" }
 }
-Copy-Item build\sparkcore.dll, build\sparkretro.dll, build\spark3ds.dll $libs
+Copy-Item build\sparkcore.dll, build\sparkretro.dll, build\spark3ds.dll, build\spark64.dll, build\sparkgc.dll $libs
 # The 3DS core's own system font (SIL Open Font License; its notices go with it)
 Copy-Item core\n3ds\font\sparkfont.bcfnt $libs
 Copy-Item core\n3ds\font\LICENSE (Join-Path $libs sparkfont-LICENSE)

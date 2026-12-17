@@ -30,3 +30,5 @@ jobs:
           python3 -m compileall -q frontend
           PYTHONPATH=frontend python3 -c "from sparkplay import core; core.lib(); print('core loads')"
           bash -n install.sh
+          PYTHONPATH=frontend python3 -m unittest discover -s tests/randomizer
+          PYTHONPATH=frontend python3 -m unittest discover -s tests/frontend

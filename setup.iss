@@ -48,7 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
 WelcomeLabel1=Spark Play
-WelcomeLabel2=Plays Game Boy, Game Boy Color, Game Boy Advance and 3DS games, with linked windows for trading and battles.%n%nThis installs Spark Play {#AppVersion}. Bring your own games.
+WelcomeLabel2=Plays Game Boy, Game Boy Color, Game Boy Advance, 3DS, N64 and GameCube games, with linked Game Boy windows for trading and battles.%n%nThis installs Spark Play {#AppVersion}. Bring your own games.
 LicenseLabel=Spark Play is free and open source. Here is its license.
 FinishedHeadingLabel=Spark Play is ready
 FinishedLabel=Spark Play is installed. Your saves go in %APPDATA%\Spark Play and stay there if you uninstall.

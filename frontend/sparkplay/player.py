@@ -12,7 +12,7 @@ import time
 import zlib
 from typing import List, Optional
 
-from . import VERSION, core, paths, sdl
+from . import APP_ID, APP_NAME, VERSION, core, paths, sdl
 from .sdl import SC
 
 FF_SPEED = 6             # fast forward runs this many frames per frame
@@ -33,6 +33,8 @@ MUTED = (0x6f, 0x9f, 0x98)
 CH_A = (0xff, 0x2e, 0x88)
 CH_B = (0x22, 0xd8, 0xff)
 PINK = (0xff, 0x4d, 0x8d)
+SURFACE = (0x0e, 0x1f, 0x22)
+SLIP = True             # the ghosts behind text (look.in_game changes these)
 
 HELP = [
     "ESC / P    PAUSE",
@@ -63,7 +65,7 @@ def ghost_text(r, x, y, s, colour, scale, ghost=True):
     S = sdl.lib()
     S.SDL_SetRenderScale(r, scale, scale)
     b = s.encode("ascii", "replace")
-    if ghost:
+    if ghost and SLIP:
         S.SDL_SetRenderDrawColor(r, *CH_A, 200)
         S.SDL_RenderDebugText(r, x / scale - 1, y / scale, b)
         S.SDL_SetRenderDrawColor(r, *CH_B, 200)
@@ -137,7 +139,7 @@ class Player:
         self.name = paths.stem(rom_path)
         tag = f"  ·  P{index + 1}" if total > 1 else ""
         tag += "  ·  LINKED" if linked else ""
-        self.title = f"{self.name}{tag}  —  Spark Play"
+        self.title = f"{self.name}{tag}  —  {APP_NAME}"
 
         w, h = self.core.width, self.core.height
         scale = settings.get("scale") or (4 if self.core.system != core.GBA else 3)
@@ -256,7 +258,7 @@ class Player:
 class Session:
     def __init__(self, roms: List[str], slots: List[int], link: bool, settings):
         S = sdl.lib()
-        S.SDL_SetAppMetadata(b"Spark Play", VERSION.encode(), b"dev.wolklaw.SparkPlay")
+        S.SDL_SetAppMetadata(APP_NAME.encode(), VERSION.encode(), APP_ID.encode())
         S.SDL_SetHint(b"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", b"1")
         if not S.SDL_Init(sdl.INIT_VIDEO | sdl.INIT_AUDIO | sdl.INIT_GAMEPAD):
             raise RuntimeError("SDL didn't start: " + sdl.error())
@@ -279,6 +281,7 @@ class Session:
         self.paused = False
         self.ff_key = self.ff_pad = False
         self.running = True
+        self.cursor = sdl.Cursor()
         self.audible: Optional[Player] = None
 
     # ── input ──
@@ -339,9 +342,11 @@ class Session:
 
     def events(self):
         S = sdl.lib()
+        self.cursor.rest()
         ev = sdl.Event()
         while S.SDL_PollEvent(C.byref(ev)):
             t = ev.type
+            self.cursor.event(t)
             if t == sdl.EVENT_QUIT:
                 self.running = False
             elif t == sdl.EVENT_WINDOW_CLOSE_REQUESTED:

@@ -5,7 +5,7 @@ import ctypes as C
 import hashlib
 import sys
 
-from . import core
+from . import TEMPLE, core
 
 
 def libraries() -> bool:
@@ -18,6 +18,8 @@ def libraries() -> bool:
     except OSError as e:
         print(f"FAIL sdl: {e}")
         ok = False
+    if TEMPLE:
+        return cores() and ok               # it plays N64 and GameCube games only
     try:
         retro.Host()
         print(f"3ds host: {retro.host_library()}")
@@ -32,13 +34,29 @@ def libraries() -> bool:
     except (OSError, AttributeError) as e:
         print(f"FAIL 3ds core: {e}")
         ok = False
+    ok = cores() and ok
     font = core3ds.font_path()
     print(f"3ds font: {font}" if font else "FAIL 3ds font: sparkfont.bcfnt not found")
-    ok = ok and bool(font)
+    return ok and bool(font)
+
+
+def cores() -> bool:
+    """The N64 and GameCube cores."""
+    from . import coregc, core64
+    ok = True
+    for name, mod in (("n64 core", core64), ("gamecube core", coregc)):
+        try:
+            mod.lib()
+            print(f"{name}: {mod.library_path()}")
+        except (OSError, AttributeError) as e:
+            print(f"FAIL {name}: {e}")
+            ok = False
     return ok
 
 
 def main(args) -> int:
+    if TEMPLE:
+        return 0 if libraries() else 1
     lib = core.lib()
     print(f"core: {core.paths.core_library()}")
     ok = libraries()
